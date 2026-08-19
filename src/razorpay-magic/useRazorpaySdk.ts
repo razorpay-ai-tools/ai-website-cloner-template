@@ -33,17 +33,40 @@ function seedConfig(kind: SdkKind, source: MagicSource): void {
 
 const loaded = new Map<string, Promise<void>>();
 
+/** A dev-server hiccup can leave a <script> request hanging forever without
+ *  firing EITHER onload or onerror — which would strand every button on
+ *  "Loading…" with nothing actionable shown. Cap the wait so the failure is
+ *  visible instead of silent. */
+const LOAD_TIMEOUT_MS = 20_000;
+
 function loadScript(url: string): Promise<void> {
   const existing = loaded.get(url);
   if (existing) return existing;
 
   const promise = new Promise<void>((resolve, reject) => {
     const script = document.createElement("script");
+
+    const timer = window.setTimeout(() => {
+      fail(new Error(`${url} did not load within ${LOAD_TIMEOUT_MS / 1000}s. Refresh the page; if it persists, restart the checkout dev server on :8000.`));
+    }, LOAD_TIMEOUT_MS);
+
+    function fail(cause: Error) {
+      window.clearTimeout(timer);
+      script.remove();
+      // Evict so the next mount retries with a fresh <script> tag rather than
+      // being handed this same dead promise.
+      loaded.delete(url);
+      reject(cause);
+    }
+
     script.src = url;
     script.async = true;
-    script.onload = () => resolve();
+    script.onload = () => {
+      window.clearTimeout(timer);
+      resolve();
+    };
     script.onerror = () =>
-      reject(
+      fail(
         new Error(
           `Could not load ${url}. If this is the local source, start the razorpay/checkout repo with PORT=8000 pnpm start (and no CHECKOUT_VERSION).`
         )
