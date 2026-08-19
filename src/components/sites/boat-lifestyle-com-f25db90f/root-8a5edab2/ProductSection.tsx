@@ -2,8 +2,9 @@
 
 /* eslint-disable @next/next/no-img-element */
 
-import { SidecartLauncher } from "@/razorpay-magic/SidecartLauncher";
-import { BOAT_BRAND, BOAT_PRODUCTS, formatRupees, type BoatProduct } from "./data";
+import Link from "next/link";
+import { BOAT_PRODUCTS, formatRupees, type BoatProduct } from "./data";
+import { BoatAddToCart } from "./BoatCart";
 import { BoatBuyNow } from "./BoatBuyNow";
 import { StarIcon } from "./icons";
 
@@ -12,9 +13,10 @@ function discountPct(product: BoatProduct): number {
 }
 
 function ProductCard({ product }: { product: BoatProduct }) {
+  const pdp = `/mirror/boat-lifestyle/products/${product.slug}`;
   return (
     <article className="group flex flex-col overflow-hidden rounded-lg border border-black/10 bg-white transition hover:shadow-lg">
-      <div className="relative bg-[#f4f5f7]">
+      <Link href={pdp} className="relative block bg-[#f4f5f7]">
         <img src={product.image} alt={product.title} className="aspect-square w-full object-contain p-4 transition group-hover:scale-[1.03]" loading="lazy" />
         <span className="absolute left-0 top-3 bg-[#ff0000] px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-white">
           Extra ₹100 Off
@@ -22,11 +24,13 @@ function ProductCard({ product }: { product: BoatProduct }) {
         <span className="absolute bottom-2 left-2 flex items-center gap-1 rounded bg-white px-1.5 py-0.5 text-[11px] font-semibold text-[#1a2024] shadow-sm">
           {product.rating.toFixed(1)} <StarIcon className="h-3 w-3 text-[#04ae4b]" />
         </span>
-      </div>
+      </Link>
 
       <div className="flex flex-1 flex-col gap-1.5 p-3">
         <p className="text-[11px] uppercase tracking-wide text-[#757c81]">{product.feature}</p>
-        <h3 className="line-clamp-2 min-h-[2.5rem] text-[14px] font-semibold leading-snug text-[#1a2024]">{product.title}</h3>
+        <h3 className="line-clamp-2 min-h-[2.5rem] text-[14px] font-semibold leading-snug text-[#1a2024]">
+          <Link href={pdp} className="hover:underline">{product.title}</Link>
+        </h3>
         <p className="flex items-baseline gap-2">
           <span className="text-[16px] font-bold text-[#1a2024]">{formatRupees(product.pricePaise)}</span>
           <span className="text-[13px] text-[#757c81] line-through">{formatRupees(product.mrpPaise)}</span>
@@ -34,14 +38,13 @@ function ProductCard({ product }: { product: BoatProduct }) {
         </p>
 
         <div className="mt-auto grid grid-cols-2 gap-2 pt-2">
-          {/* Real store behavior: Add to Cart opens the cart drawer — here the
-              genuine Razorpay Sidecart, wearing boAt's colour. */}
-          <SidecartLauncher
-            brand={BOAT_BRAND}
-            label="Add to Cart"
+          {/* Real store behavior: Add to Cart drops the product into the cart
+              and opens the genuine Razorpay Sidecart carrying it. */}
+          <BoatAddToCart
+            product={product}
             className="rounded-md border border-[#1a2024] px-2 py-2 text-[12px] font-bold text-[#1a2024] transition hover:bg-[#1a2024]/5 disabled:opacity-50"
           />
-          <BoatBuyNow className="rounded-md bg-[#1a2024] px-2 py-2 text-[12px] font-bold text-white transition hover:brightness-125 disabled:opacity-50" />
+          <BoatBuyNow product={product} className="rounded-md bg-[#1a2024] px-2 py-2 text-[12px] font-bold text-white transition hover:brightness-125 disabled:opacity-50" />
         </div>
       </div>
     </article>

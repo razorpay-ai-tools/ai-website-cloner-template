@@ -3,9 +3,9 @@
 /* eslint-disable @next/next/no-img-element -- CDN-free local asset, plain img keeps the clone dependency-light */
 
 import { LoginWithRazorpay } from "@/razorpay-magic/LoginWithRazorpay";
-import { SidecartLauncher } from "@/razorpay-magic/SidecartLauncher";
-import { BOAT_BRAND, ASSET_ROOT } from "./data";
-import { CaretIcon, SearchIcon } from "./icons";
+import { BoatCartIcon } from "./BoatCart";
+import { ASSET_ROOT } from "./data";
+import { CaretIcon, CartIcon, SearchIcon } from "./icons";
 
 const NAV = [
   { label: "Categories", caret: true },
@@ -50,12 +50,11 @@ export function SiteHeader() {
           {/* Account area — the real razorpay-id widget anchors exactly where
               boAt's own "My Account" affordance lives. */}
           <LoginWithRazorpay className="rounded-full border border-black/10 px-3 py-1.5 text-xs font-semibold text-[#1a2024] transition hover:bg-[#f4f5f7] disabled:opacity-50" />
-          {/* Cart icon — opens the real Sidecart drawer, as Add to Cart does on
-              the live store. */}
-          <SidecartLauncher
-            brand={BOAT_BRAND}
-            className="flex h-9 w-9 items-center justify-center rounded-full text-[#1a2024] transition hover:bg-[#f4f5f7] disabled:opacity-50 [&>*]:h-5 [&>*]:w-5"
-          />
+          {/* Cart icon — opens the real Sidecart drawer carrying the products
+              added on this page, count badge included. */}
+          <BoatCartIcon className="relative flex h-9 w-9 items-center justify-center rounded-full text-[#1a2024] transition hover:bg-[#f4f5f7] disabled:opacity-50">
+            <CartIcon className="h-5 w-5" />
+          </BoatCartIcon>
         </div>
       </div>
     </header>
