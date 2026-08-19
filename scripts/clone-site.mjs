@@ -8,7 +8,7 @@
  *   1. src/mirrors/<slug>/config.ts        (SiteConfig module)
  *   2. src/mirrors/registry.ts             (idempotent import + entry append)
  *   3. public/sites/<slug>/                (logo, favicon, hero, product images)
- *   4. <MOCK_API_DIR>/mirrors/<slug>.json  (mock checkout orders)
+ *   4. <MOCK_API_DIR>/mirrors/<slug>.json  (mock checkout orders + branding)
  *
  * Zero npm dependencies: Node >= 24 global fetch + regex parsing only.
  * --dry-run performs the full fetch + extraction and prints every would-be
@@ -106,7 +106,25 @@ function parseArgs(argv) {
     console.error("Usage: node scripts/clone-site.mjs <url> [--slug x] [--dry-run]");
     process.exit(1);
   }
-  if (!/^https?:\/\//i.test(args.url)) args.url = `https://${args.url}`;
+  // Users paste whatever their address bar holds — a PDP link with a path,
+  // query params, a hash, trailing punctuation from a chat message. The clone
+  // always starts from the storefront ROOT, so comprehend the link and reduce
+  // it to its origin rather than rejecting it or cloning a product page as if
+  // it were the homepage.
+  const cleaned = args.url.trim().replace(/[),.;。]+$/, "");
+  const withScheme = /^https?:\/\//i.test(cleaned) ? cleaned : `https://${cleaned}`;
+  let parsed;
+  try {
+    parsed = new URL(withScheme);
+  } catch {
+    console.error(`FATAL: "${args.url}" is not a URL I can understand.`);
+    process.exit(1);
+  }
+  if (parsed.pathname !== "/" || parsed.search || parsed.hash) {
+    console.log(`Link:     ${withScheme}`);
+    console.log(`          → cloning the storefront at its root, ${parsed.origin}`);
+  }
+  args.url = parsed.origin + "/";
   return args;
 }
 
@@ -912,8 +930,10 @@ async function main() {
     logoPath = `brand/logo${extFromUrl(brand.logo.url, ".png")}`;
     assetManifest[logoPath] = brand.logo.url;
   }
+  let faviconPath;
   if (brand.favicon) {
-    assetManifest[`brand/favicon${extFromUrl(brand.favicon, ".ico")}`] = brand.favicon;
+    faviconPath = `brand/favicon${extFromUrl(brand.favicon, ".ico")}`;
+    assetManifest[faviconPath] = brand.favicon;
   }
   let heroPath;
   if (brand.heroSrc) {
@@ -1091,10 +1111,33 @@ async function main() {
     };
   });
 
+  // ---- mock branding ---------------------------------------------------------
+  // The mock merges this into /v2/preferences while the mirror is active, so
+  // the real SSO login widget + checkout show the merchant's own logo and name
+  // in a 32x32 rounded tile. Prefer the favicon/apple-touch-icon — it's square,
+  // the header logo usually isn't — then the logo, else drop the block entirely
+  // rather than write null. The URL must load from the checkout iframe's origin
+  // (localhost:8000), so point at the cloner-served copy whenever the asset is
+  // downloaded, and keep the remote URL only when it isn't.
+  const localAssetUrl = (rel) => `http://localhost:4600/sites/${slug}/${rel}`;
+  const brandingCandidates = [
+    ...(faviconPath ? [{ rel: faviconPath, remote: brand.favicon }] : []),
+    ...(logoPath ? [{ rel: logoPath, remote: brand.logo.url }] : []),
+  ];
+  const brandingPick =
+    brandingCandidates.find((c) => assetOk(c.rel)) ?? brandingCandidates[0];
+  const branding = brandingPick
+    ? {
+        name: brand.name.display,
+        logoUrl: assetOk(brandingPick.rel) ? localAssetUrl(brandingPick.rel) : brandingPick.remote,
+      }
+    : undefined;
+
   // ---- mock API JSON ---------------------------------------------------------
   const mockJson = {
     site: slug,
     sourceHost,
+    ...(branding ? { branding } : {}),
     orders: Object.fromEntries(
       selected.map((p) => [
         p.orderId,
@@ -1144,6 +1187,7 @@ async function main() {
   log(`Brand name:   ${config.brandName}  (og:site_name/title: "${brand.name.full}")`);
   log(`Logo:         ${brand.logo?.url ?? "none (wordmark fallback)"}  [${config.header.logoWidth}x${config.header.logoHeight}]`);
   log(`Favicon:      ${brand.favicon ?? "none"}`);
+  log(`Branding:     ${branding ? `"${branding.name}" · ${branding.logoUrl}` : "omitted (no favicon/logo candidate)"}  -> mock /v2/preferences`);
   log(`Font:         ${brand.sourceFont ?? "unknown"} -> ${brand.renderFont}`);
   log(`Primary:      ${brand.primary.color}  (${brand.primary.source})`);
   log(`Surface:      ${brand.surface}`);
@@ -1188,7 +1232,7 @@ async function main() {
   for (const t of timings) log(`  ${t.label.padEnd(20)} ${String(t.ms).padStart(6)} ms`);
   log(`  ${"TOTAL".padEnd(20)} ${String(totalMs).padStart(6)} ms`);
   log("");
-  log(`Summary: platform=${platform} degraded=${degraded} products=${selected.length}` +
+  log(`Summary: platform=${platform} degraded=${degraded} products=${selected.length} branding=${branding ? "included" : "omitted"}` +
     (args.dryRun ? " (dry-run, nothing written)" : ` assets=${[...assetResults.values()].filter((r) => r.ok).length}/${assetResults.size}`));
   if (!args.dryRun) {
     if (newSiteDir) log("Reminder: restart the cloner dev server — a new site dir changed registry imports.");

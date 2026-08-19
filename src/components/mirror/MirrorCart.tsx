@@ -1,7 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { resolveConfig } from "@/razorpay-magic/config";
+import { toCheckoutTheme } from "@/razorpay-magic/brand";
+import { resolveConfig, SOURCES, type MagicConfig } from "@/razorpay-magic/config";
 import { useRazorpaySdk } from "@/razorpay-magic/useRazorpaySdk";
 import { assetUrl, pdpHref, type ResolvedSite } from "@/mirrors/resolve";
 import type { MirrorProduct } from "@/mirrors/schema";
@@ -31,6 +32,14 @@ interface CartStore {
   listeners: Set<() => void>;
   frameReady: boolean;
   pendingOpens: Array<() => void>;
+  /** True while a checkout_click is being turned into an open checkout —
+   *  the event can fire twice in quick succession, and two checkout frames
+   *  stacked on each other is worse than ignoring the echo. */
+  checkoutInFlight: boolean;
+  /** Last checkout-hop failure, surfaced inline by the buttons. Lives on the
+   *  store because the checkout_click handler runs in module scope, far from
+   *  any component's setState — the listener fan-out re-renders the readers. */
+  checkoutError: string | null;
 }
 
 const stores = new Map<string, CartStore>();
@@ -38,7 +47,15 @@ const stores = new Map<string, CartStore>();
 function storeFor(siteSlug: string): CartStore {
   let store = stores.get(siteSlug);
   if (!store) {
-    store = { quantities: new Map(), instance: null, listeners: new Set(), frameReady: false, pendingOpens: [] };
+    store = {
+      quantities: new Map(),
+      instance: null,
+      listeners: new Set(),
+      frameReady: false,
+      pendingOpens: [],
+      checkoutInFlight: false,
+      checkoutError: null,
+    };
     stores.set(siteSlug, store);
   }
   return store;
@@ -162,7 +179,7 @@ function upsellRecommendations(site: ResolvedSite) {
     });
 }
 
-function ensureInstance(site: ResolvedSite, config: { keyId: string }): boolean {
+function ensureInstance(site: ResolvedSite, config: MagicConfig): boolean {
   const store = storeFor(site.slug);
   if (store.instance) return true;
   const RazorpayCart = (window as unknown as { RazorpayCart?: new (o: unknown) => SidecartInstance }).RazorpayCart;
@@ -229,6 +246,7 @@ function ensureInstance(site: ResolvedSite, config: { keyId: string }): boolean 
       : {}),
   });
   wireAsyncEvents(site, store);
+  wireCheckoutClick(site, store, config);
   return true;
 }
 
@@ -311,9 +329,134 @@ function wireAsyncEvents(site: ResolvedSite, store: CartStore) {
   });
 }
 
+// ---- The checkout hop: Sidecart -> Magic Checkout ----------------------------
+//
+// Unlike the async_event mutations above, checkout_click is fire-and-forget BY
+// DESIGN: the iframe posts {source:'sidecart', eventType:'checkout_click',
+// payload:{sidecartTrackingId, isRedirectToNativeCheckout, contact?, email?}}
+// with no messageId and expects no response — then dismisses the drawer on its
+// own (~300ms later it also emits 'close'). The SDK deliberately does NOT open
+// checkout: in production the storefront's own integration snippet owns that
+// hop, minting an order for whatever is in the cart and launching checkout
+// itself. The mirror IS that snippet, so the same work happens here — POST the
+// live cart to the mock API's order-mint route, then open Magic Checkout on
+// the minted order the way MirrorBuyNow opens its per-product ones.
+
+interface MagicCheckoutInstance {
+  open: () => void;
+  on: (event: string, handler: (payload: unknown) => void) => void;
+}
+
+/** Mock API route (added alongside this handler) that mints an order whose
+ *  amount and line_items mirror the RzpCartDetails body it is sent. */
+const ORDER_MINT_PATH = "/v1/magic/demo/order";
+
+async function openMagicCheckout(
+  site: ResolvedSite,
+  store: CartStore,
+  config: MagicConfig,
+  hint: { contact?: string; email?: string } | undefined,
+) {
+  const source = SOURCES[config.source];
+  // Snapshot the cart NOW: by the time checkout paints, the drawer is gone and
+  // nothing stops the quantities from changing underneath.
+  const cart = buildCartDetails(site, store.quantities);
+
+  // Magic engages off the one_click_checkout feature plus an order carrying
+  // line_items — only the local mock API can mint such an order on demand.
+  // Hosted degrades to standard checkout on the cart total, the same
+  // supportsMagic split MirrorBuyNow makes.
+  let orderId: string | undefined;
+  let amountPaise = cart.total_price;
+  if (source.supportsMagic) {
+    const response = await fetch(source.api.replace(/\/$/, "") + ORDER_MINT_PATH, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(cart),
+    });
+    if (!response.ok) {
+      throw new Error(
+        `Could not create the demo order (HTTP ${response.status}). Restart the checkout dev server so ${ORDER_MINT_PATH} is served.`,
+      );
+    }
+    const minted = (await response.json()) as { order_id: string; amount?: number };
+    orderId = minted.order_id;
+    // The order's amount is what checkout will charge; trust it over our sum.
+    if (typeof minted.amount === "number") amountPaise = minted.amount;
+  }
+
+  const Razorpay = (window as unknown as { Razorpay?: new (o: unknown) => MagicCheckoutInstance }).Razorpay;
+  if (!Razorpay) throw new Error("Magic Checkout is still loading.");
+
+  const checkout = site.razorpay.checkout;
+  // Same reasoning as MirrorBuyNow: the logo renders on the checkout origin,
+  // where a relative path would 404, so it must go in absolute.
+  const logoUrl = `${window.location.origin}${site.assetRoot}/${site.header.logo}`;
+  // Anything the drawer collected (contact/email ride on the checkout_click
+  // payload) beats the site's static demo prefill — it is what the buyer just
+  // typed, seconds ago.
+  const prefill = {
+    ...(checkout.prefill ?? {}),
+    ...(hint?.contact ? { contact: hint.contact } : {}),
+    ...(hint?.email ? { email: hint.email } : {}),
+  };
+
+  // A fresh instance per hop, unlike MirrorBuyNow's per-product cache: the
+  // order id is fixed at construction and every checkout_click mints a new
+  // order for a new cart, so there is nothing stable to key a cache on.
+  const instance = new Razorpay({
+    key: config.keyId,
+    amount: amountPaise,
+    currency: site.currency.code,
+    ...toCheckoutTheme({ ...site.brand, logoUrl }, { wideLogo: site.wideLogo }),
+    ...(orderId ? { order_id: orderId, one_click_checkout: true, show_address: true } : {}),
+    ...(Object.keys(prefill).length ? { prefill } : {}),
+    // Provenance notes are mandatory and win over author notes.
+    notes: {
+      ...checkout.notes,
+      magic_mirror_demo: "true",
+      mirrored_from: site.provenance.sourceHost,
+      checkout_source: "sidecart",
+    },
+  });
+  instance.on("payment.failed", () => {
+    store.checkoutError = "Payment failed (demo environment).";
+    store.listeners.forEach((fn) => fn());
+  });
+
+  // The drawer dismisses itself right after emitting checkout_click; opening
+  // under its close animation leaves two backdrops fighting, so wait it out.
+  await new Promise((resolve) => window.setTimeout(resolve, 350));
+  instance.open();
+}
+
+function wireCheckoutClick(site: ResolvedSite, store: CartStore, config: MagicConfig) {
+  const instance = store.instance;
+  if (!instance) return;
+  const notify = () => store.listeners.forEach((fn) => fn());
+
+  instance.on("checkout_click", (raw?: unknown) => {
+    const payload = raw as { contact?: string; email?: string } | undefined;
+    if (store.checkoutInFlight) return;
+    store.checkoutInFlight = true;
+    store.checkoutError = null;
+    notify();
+    openMagicCheckout(site, store, config, payload)
+      .catch((cause: unknown) => {
+        // Mock down or the mint route not restarted in yet: report inline like
+        // every other sidecart failure — never a crash, never a silent no-op.
+        store.checkoutError = cause instanceof Error ? cause.message : String(cause);
+      })
+      .finally(() => {
+        store.checkoutInFlight = false;
+        notify();
+      });
+  });
+}
+
 function openSidecart(
   site: ResolvedSite,
-  config: { keyId: string },
+  config: MagicConfig,
   source: string,
   setError: (message: string) => void,
 ) {
@@ -347,10 +490,29 @@ function openSidecart(
 
 /** Construct the SDK instance as soon as sidecart.js is ready, so the iframe's
  *  frame_loaded handshake completes long before the first human click. */
-function useEagerSidecart(site: ResolvedSite, status: string, keyId: string) {
+function useEagerSidecart(site: ResolvedSite, status: string, config: MagicConfig) {
+  const { keyId, source } = config;
   useEffect(() => {
-    if (status === "ready") ensureInstance(site, { keyId });
-  }, [site, status, keyId]);
+    // Rebuilt from primitives: resolveConfig() returns a fresh object every
+    // render, and depending on it directly would re-run this each time.
+    if (status === "ready") ensureInstance(site, resolveConfig({ keyId, source }));
+  }, [site, status, keyId, source]);
+}
+
+/** Subscribes a component to the store's checkout-hop error, reusing the same
+ *  listener fan-out the cart badge uses. */
+function useCheckoutError(siteSlug: string): string | null {
+  const [message, setMessage] = useState<string | null>(null);
+  useEffect(() => {
+    const store = storeFor(siteSlug);
+    const notify = () => setMessage(store.checkoutError);
+    store.listeners.add(notify);
+    notify();
+    return () => {
+      store.listeners.delete(notify);
+    };
+  }, [siteSlug]);
+  return message;
 }
 
 // ---- Buttons ----------------------------------------------------------------
@@ -366,8 +528,13 @@ export function MirrorAddToCart({
 }) {
   const config = resolveConfig();
   const { status, error } = useRazorpaySdk("sidecart", config);
+  // The checkout hop needs magic-checkout.js too — loaded here, ahead of the
+  // click, so window.Razorpay exists by the time the drawer fires
+  // checkout_click (cheap: loadScript caches by URL).
+  useRazorpaySdk("magicCheckout", config);
   const [runtimeError, setRuntimeError] = useState<string | null>(null);
-  useEagerSidecart(site, status, config.keyId);
+  const checkoutError = useCheckoutError(site.slug);
+  useEagerSidecart(site, status, config);
 
   const add = useCallback(() => {
     setRuntimeError(null);
@@ -376,14 +543,13 @@ export function MirrorAddToCart({
     openSidecart(site, config, "add_to_cart", setRuntimeError);
   }, [site, config, product.slug]);
 
+  const message = error ?? runtimeError ?? checkoutError;
   return (
     <>
       <button type="button" onClick={add} disabled={status !== "ready"} className={className}>
         {status === "loading" ? "Loading…" : site.razorpay.addToCartLabel}
       </button>
-      {(error ?? runtimeError) ? (
-        <p className="mt-1 text-[10px] leading-tight text-amber-700">{error ?? runtimeError}</p>
-      ) : null}
+      {message ? <p className="mt-1 text-[10px] leading-tight text-amber-700">{message}</p> : null}
     </>
   );
 }
@@ -399,9 +565,13 @@ export function MirrorCartIcon({
 }) {
   const config = resolveConfig();
   const { status } = useRazorpaySdk("sidecart", config);
+  // Same eager magic-checkout.js load as MirrorAddToCart: the header icon can
+  // be the only cart entry point on a page, and the drawer's Checkout button
+  // must find window.Razorpay ready.
+  useRazorpaySdk("magicCheckout", config);
   const [, setError] = useState<string | null>(null);
   const [count, setCount] = useState(0);
-  useEagerSidecart(site, status, config.keyId);
+  useEagerSidecart(site, status, config);
 
   // Re-render the badge when any Add to Cart changes this site's shared cart.
   useEffect(() => {
