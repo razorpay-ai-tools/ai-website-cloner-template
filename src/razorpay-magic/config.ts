@@ -29,7 +29,10 @@ export const SOURCES: Record<MagicSource, SourceConfig> = {
   // overrides. Run it WITHOUT CHECKOUT_VERSION or those bundles are not built.
   local: {
     origin: "http://localhost:8000",
-    checkoutFrame: "http://localhost:8000/checkout-v2.html?force_checkout_v2=1",
+    // hide_dev_tools=1 suppresses the checkout dev build's kitchen-sink overlay
+    // ("V2 Docs" / "show Theme Tokens"), which otherwise floats over the mirror
+    // and breaks the illusion that this is a production storefront.
+    checkoutFrame: "http://localhost:8000/checkout-v2.html?force_checkout_v2=1&hide_dev_tools=1",
     api: "http://localhost:8000/api/",
     supportsMagic: true,
   },
@@ -47,6 +50,11 @@ export const SDK_PATHS = {
   magicCheckout: { local: "/magic-checkout.js", hosted: "/v1/checkout-1cc.js" },
   sidecart: { local: "/sidecart.js", hosted: "/v1/sidecart.js" },
   razorpayId: { local: "/razorpay-id.js", hosted: "/v1/razorpay-id.js" },
+  /** The legacy-but-fully-themeable login widget. razorpay-id.js is its
+   *  successor, but that SDK exposes no widget_theme at all — sso.js's
+   *  constructor options override merchant prefs, which is what lets every
+   *  mirror brand the login panel client-side. */
+  sso: { local: "/sso.js", hosted: "/v1/sso.js" },
 } as const;
 
 export interface MagicConfig {

@@ -1,7 +1,3 @@
-export { MagicCheckoutButton } from "./MagicCheckoutButton";
-export type { CartLineItem, MagicCheckoutButtonProps } from "./MagicCheckoutButton";
-export { SidecartLauncher } from "./SidecartLauncher";
-export { LoginWithRazorpay } from "./LoginWithRazorpay";
 export { resolveConfig, SOURCES, sdkUrl } from "./config";
 export {
   extractBrandTokens,

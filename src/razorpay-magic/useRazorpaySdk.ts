@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { SOURCES, sdkUrl, type MagicConfig, type MagicSource } from "./config";
 
-type SdkKind = "magicCheckout" | "sidecart" | "razorpayId";
+type SdkKind = "magicCheckout" | "sidecart" | "razorpayId" | "sso";
 type Status = "loading" | "ready" | "error";
 
 /** Each SDK reads its config off a global exactly once, at script init. So the
@@ -23,12 +23,17 @@ function seedConfig(kind: SdkKind, source: MagicSource): void {
       config: { api: cfg.api, frameApi: cfg.api, frame: cfg.checkoutFrame },
     };
   } else if (kind === "sidecart") {
+    // api must be the MOCK base (origin + /api), not the bare origin: the
+    // sidecart bundle honours this config, and the drawer's iframe blocks on
+    // its own /v2/preferences + /v1/magic/sidecart/config calls — pointed at
+    // the bare origin they 404 and the drawer never paints.
     w.RazorpayCart = {
       ...(w.RazorpayCart ?? {}),
-      config: { api: cfg.origin, frame: `${cfg.origin}/sidecart.html` },
+      config: { api: cfg.api.replace(/\/$/, ""), frame: `${cfg.origin}/sidecart.html` },
     };
   }
-  // razorpayId derives its frame from its own config module and needs no seed.
+  // razorpayId and sso derive their frames from their own config modules (the
+  // dev builds hardcode localhost:8000) and need no seed.
 }
 
 const loaded = new Map<string, Promise<void>>();
