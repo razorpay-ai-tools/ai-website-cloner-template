@@ -5,6 +5,15 @@
  * Source of truth: .claude/skills/clone-website/SKILL.md
  *
  * Usage: node scripts/sync-skills.mjs
+ *
+ * WRITES: only inside this repo. Every destination goes through write(), which
+ * joins onto ROOT (the repo root, derived from this file's own location), so the
+ * paths below are repo-relative by construction and nothing lands outside it.
+ * Every generated file is overwritten wholesale and carries a "do not edit"
+ * header — CI re-runs this and fails if the tree is dirty (.github/workflows/ci.yml).
+ *
+ * Nothing imports this module; it is a maintainer command, run by hand or by CI
+ * after SKILL.md changes. It is not part of the clone pipeline.
  */
 
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
@@ -35,10 +44,13 @@ const shortDesc = 'Reverse-engineer and clone one or more websites as pixel-perf
 
 // --- Helpers ---
 
+let written = 0;
+
 function write(relPath, content) {
   const full = join(ROOT, relPath);
   mkdirSync(dirname(full), { recursive: true });
   writeFileSync(full, content, 'utf8');
+  written += 1;
   console.log(`  \u2713 ${relPath}`);
 }
 
@@ -128,4 +140,5 @@ write(
   ) + '\n'
 );
 
-console.log('\nDone! 13 platform command/skill files generated from source skill.');
+// Counted, not hardcoded: the number drifts every time a platform is added.
+console.log(`\nDone! ${written} platform command/skill files generated from source skill.`);

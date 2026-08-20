@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { resolveConfig, SOURCES } from "@/razorpay-magic/config";
+import { resolveConfig, SOURCES, type MagicSource } from "@/razorpay-magic/config";
 import { useRazorpaySdk } from "@/razorpay-magic/useRazorpaySdk";
 import type { ResolvedSite } from "@/mirrors/resolve";
 import { UserIcon } from "./icons";
@@ -30,15 +30,20 @@ interface SsoWidgetTheme {
   };
 }
 
+/** Only the members the mirror actually calls. The widget's surface is wider
+ *  (close, loginFailed, …); typing what we do not use would claim a dependency
+ *  we have not verified against the SDK we load. */
 interface SsoInstance {
   open: () => void;
-  close: () => void;
   on: (event: string, handler: (payload?: unknown) => void) => void;
   loginSuccess: () => void;
-  loginFailed: (reason?: string) => void;
 }
 
 type SsoConstructor = new (options: { key: string; widget_theme: SsoWidgetTheme }) => SsoInstance;
+
+/** The SDK-loading states this component branches on, taken from the loader
+ *  rather than restated, so the two cannot drift. */
+type SdkStatus = ReturnType<typeof useRazorpaySdk>["status"];
 
 /** Fonts sso.js actually honours (checkout app/v2/sso). Anything else falls
  *  back silently inside the widget, so we send Inter explicitly instead of
@@ -165,119 +170,107 @@ function ensureInstance(site: ResolvedSite, keyId: string): SsoInstance | null {
   return instance;
 }
 
-/** The header account affordance: a round profile-icon button anchored exactly
- *  where the merchant's own "My Account" lives, opening the fully-branded
- *  Razorpay login widget. Mounted on every mirror page via SiteShell, so it
- *  also owns the auto-open nudge timer (the SDK itself never auto-opens —
- *  trigger_source is hardcoded 'manual'; production does this from an injected
- *  storefront snippet, and here the host page is ours). */
-export function MirrorProfile({ site, className }: { site: ResolvedSite; className?: string }) {
-  const config = resolveConfig();
-  const { status, error } = useRazorpaySdk("sso", config);
-  const [runtimeError, setRuntimeError] = useState<string | null>(null);
+/**
+ * Whether this browser session has a completed login for the site.
+ *
+ * The flag lives at module scope (the SDK handler that sets it is bound once
+ * per site), so this subscribes the component to it and seeds from
+ * sessionStorage — a reload keeps the signed-in affordance. Synced in an
+ * effect, not during render, to avoid an SSR/client hydration mismatch.
+ */
+function useSignedInState(slug: string) {
   const [loggedIn, setLoggedIn] = useState(false);
-  const [menuOpen, setMenuOpen] = useState(false);
 
-  // Signed-in state lives at module scope (the SDK handler that sets it is
-  // bound once per site); this effect subscribes the component to it and seeds
-  // from sessionStorage so a reload keeps the signed-in affordance. Synced in
-  // an effect, not render, to avoid an SSR/client hydration mismatch.
   useEffect(() => {
     const sync = () =>
-      setLoggedIn(loggedInSites.has(site.slug) || sessionStorage.getItem(nudgeKey(site.slug)) === "done");
+      setLoggedIn(loggedInSites.has(slug) || sessionStorage.getItem(nudgeKey(slug)) === "done");
     sync();
     loginStateListeners.add(sync);
     return () => {
       loginStateListeners.delete(sync);
     };
-  }, [site.slug]);
+  }, [slug]);
 
-  // Active-mirror beacon: the checkout mock API serves ONE /v2/preferences for
-  // every mirror, so it can't know whose logo/brand-name the SSO widget and
-  // checkout should wear — this tells it which mirror is live. Fire-and-forget
-  // by design: the mock route lands in parallel, so a 404 today must stay
-  // silent. Only the local mock has (or ever will have) the route, hence the
-  // supportsMagic gate rather than beaconing production.
+  return [loggedIn, setLoggedIn] as const;
+}
+
+/**
+ * Active-mirror beacon: the checkout mock API serves ONE /v2/preferences for
+ * every mirror, so it can't know whose logo/brand-name the SSO widget and
+ * checkout should wear — this tells it which mirror is live. Fire-and-forget by
+ * design: the mock route lands in parallel, so a 404 today must stay silent.
+ * Only the local mock has (or ever will have) the route, hence the
+ * supportsMagic gate rather than beaconing production.
+ */
+function useActiveMirrorBeacon(slug: string, sourceName: MagicSource): void {
   useEffect(() => {
-    if (beaconedSlug === site.slug) return;
-    const source = SOURCES[config.source];
+    if (beaconedSlug === slug) return;
+    const source = SOURCES[sourceName];
     if (!source.supportsMagic) return;
-    beaconedSlug = site.slug;
+    beaconedSlug = slug;
     fetch(`${source.api}mirror/active`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ slug: site.slug }),
+      body: JSON.stringify({ slug }),
       keepalive: true,
+      // Deliberately unhandled: see above — the mirror must render identically
+      // whether or not the mock has this route.
     }).catch(() => {});
-  }, [site.slug, config.source]);
+  }, [slug, sourceName]);
+}
 
-  // Construct eagerly at SDK-ready, not first click, so the widget's iframe
-  // warms up before any human interaction — same reasoning as useEagerSidecart.
+/** A positive number of seconds, or null for absent, junk, or non-positive
+ *  input — the three ways `?magic_nudge=` arrives without meaning anything. */
+function secondsFromParam(raw: string | null): number | null {
+  if (raw === null) return null;
+  const value = Number(raw);
+  return Number.isFinite(value) && value > 0 ? value : null;
+}
+
+/**
+ * Auto-open nudge: N seconds after landing, once per browser session even
+ * across reloads (sessionStorage, keyed per site). The landing app hands over
+ * with ?magic_nudge=<seconds>: that param overrides autoOpenSeconds AND clears
+ * the once-per-session guard — a fresh handover from the generator is a fresh
+ * demo run, so the nudge must fire even if this browser session saw the mirror
+ * before. The window reads live inside the effect, which never runs during SSR.
+ *
+ * Owned by the profile icon rather than by a page because the SDK itself never
+ * auto-opens (trigger_source is hardcoded 'manual'); production does this from
+ * an injected storefront snippet, and here the host page is ours.
+ */
+function useAutoOpenNudge(site: ResolvedSite, status: SdkStatus, keyId: string): void {
   useEffect(() => {
     if (status !== "ready") return;
-    try {
-      ensureInstance(site, config.keyId);
-    } catch (cause) {
-      setRuntimeError(cause instanceof Error ? cause.message : String(cause));
-    }
-  }, [site, status, config.keyId]);
 
-  const open = useCallback(() => {
-    // Signed in → the account menu, never the login widget (whose spent
-    // instance could not re-open anyway; see the signed-in state note above).
-    if (loggedIn) {
-      setMenuOpen((value) => !value);
-      return;
-    }
-    setRuntimeError(null);
-    try {
-      const instance = ensureInstance(site, config.keyId);
-      if (!instance) {
-        setRuntimeError("Login is still loading. Try again in a moment.");
-        return;
-      }
-      // A deliberate open satisfies the nudge's purpose for this session.
-      sessionStorage.setItem(nudgeKey(site.slug), "manual");
-      instance.open();
-    } catch (cause) {
-      setRuntimeError(cause instanceof Error ? cause.message : String(cause));
-    }
-  }, [site, config.keyId, loggedIn]);
+    // A FRAMED mirror never opens this by itself.
+    //
+    // Being in a frame means the agent stage is hosting us (MirrorStage on the
+    // landing app), and there Ray narrates the three widgets and spotlights each
+    // entry point in turn. A timed popup in that context is actively harmful,
+    // not merely redundant: MEASURED, the nudge fired ~5s after arrival, covered
+    // the storefront while Ray was still introducing Magic Checkout, and its
+    // full-viewport iframe then intercepted the click on the very cart icon Ray
+    // had just highlighted — the merchant could not follow the tour.
+    //
+    // Standalone visits are unchanged: open a mirror in its own tab and the
+    // nudge still demonstrates the widget, which is what it was written for.
+    if (window.parent !== window) return;
 
-  const signOut = useCallback(() => {
-    loggedInSites.delete(site.slug);
-    loginIdentity.delete(site.slug);
-    // "manual", not removal: signing out shouldn't resurrect the auto-nudge.
-    sessionStorage.setItem(nudgeKey(site.slug), "manual");
-    // The spent instance can't serve another login — drop it so the next open
-    // constructs a fresh widget (its hidden leftover container is inert).
-    instances.delete(site.slug);
-    setMenuOpen(false);
-    setLoggedIn(false);
-  }, [site.slug]);
-
-  // Auto-open nudge: N seconds after landing, once per browser session even
-  // across reloads (sessionStorage, keyed per site). The landing app hands
-  // over with ?magic_nudge=<seconds>: that param overrides autoOpenSeconds AND
-  // clears the once-per-session guard — a fresh handover from the generator is
-  // a fresh demo run, so the nudge must fire even if this browser session saw
-  // the mirror before. The window read lives inside the effect, which never
-  // runs during SSR.
-  useEffect(() => {
-    if (status !== "ready") return;
-    const raw = new URLSearchParams(window.location.search).get("magic_nudge");
-    const fromUrl = raw !== null ? Number(raw) : NaN;
     // The URL param is stripped on first consume, but this effect can re-run
     // before the timer fires (React strict-mode double-invoke, SDK status
     // flaps) — without the stash the re-run would fall back to the site
     // default and quietly stretch the promised 5s handover nudge.
-    const override = Number.isFinite(fromUrl) && fromUrl > 0 ? fromUrl : pendingNudge.get(site.slug) ?? NaN;
-    const nudged = Number.isFinite(override) && override > 0;
+    const handover =
+      secondsFromParam(new URLSearchParams(window.location.search).get("magic_nudge")) ??
+      pendingNudge.get(site.slug) ??
+      null;
 
-    const seconds = nudged ? override : site.razorpay.login.autoOpenSeconds ?? 0;
+    const seconds = handover ?? site.razorpay.login.autoOpenSeconds ?? 0;
     if (seconds <= 0) return;
-    if (nudged) {
-      pendingNudge.set(site.slug, override);
+
+    if (handover !== null) {
+      pendingNudge.set(site.slug, handover);
       sessionStorage.removeItem(nudgeKey(site.slug));
       // Consume the param immediately (not at fire time): it survives reloads,
       // and a stale one would keep resurrecting the nudge — even wiping a
@@ -304,14 +297,88 @@ export function MirrorProfile({ site, className }: { site: ResolvedSite; classNa
       // no nudge.
       sessionStorage.setItem(nudgeKey(site.slug), "auto");
       try {
-        ensureInstance(site, config.keyId)?.open();
+        ensureInstance(site, keyId)?.open();
       } catch {
         // Best-effort by design; the click path surfaces real errors.
       }
     }, seconds * 1000);
 
     return () => window.clearTimeout(timer);
-  }, [site, status, config.keyId]);
+  }, [site, status, keyId]);
+}
+
+/** The header account affordance: a round profile-icon button anchored exactly
+ *  where the merchant's own "My Account" lives, opening the fully-branded
+ *  Razorpay login widget. Mounted on every mirror page via SiteShell. */
+export function MirrorProfile({ site, className }: { site: ResolvedSite; className?: string }) {
+  const config = resolveConfig();
+  const { status, error } = useRazorpaySdk("sso", config);
+  const [runtimeError, setRuntimeError] = useState<string | null>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [loggedIn, setLoggedIn] = useSignedInState(site.slug);
+
+  useActiveMirrorBeacon(site.slug, config.source);
+
+  /** Surface a thrown construction failure under the icon. The SDK throws a
+   *  plain Error for missing Web Crypto, but it is third-party code — report
+   *  whatever it threw rather than assuming a shape. */
+  const report = useCallback((cause: unknown) => {
+    setRuntimeError(cause instanceof Error ? cause.message : String(cause));
+  }, []);
+
+  // Construct eagerly at SDK-ready, not first click, so the widget's iframe
+  // warms up before any human interaction — same reasoning as useEagerSidecart.
+  useEffect(() => {
+    if (status !== "ready") return;
+    try {
+      ensureInstance(site, config.keyId);
+    } catch (cause) {
+      // The set-state-in-effect rule is suppressed, not worked around: this is
+      // a once-per-broken-host failure path (no crypto.subtle → the SDK
+      // constructor throws), so the cascading renders the rule guards against
+      // cannot happen. Deferring the same setState into a task would only hide
+      // it from the linter, and dropping it would leave the merchant with a
+      // dead account icon and no explanation until they clicked it.
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      report(cause);
+    }
+  }, [site, status, config.keyId, report]);
+
+  const open = useCallback(() => {
+    // Signed in → the account menu, never the login widget (whose spent
+    // instance could not re-open anyway; see the signed-in state note above).
+    if (loggedIn) {
+      setMenuOpen((value) => !value);
+      return;
+    }
+    setRuntimeError(null);
+    try {
+      const instance = ensureInstance(site, config.keyId);
+      if (!instance) {
+        setRuntimeError("Login is still loading. Try again in a moment.");
+        return;
+      }
+      // A deliberate open satisfies the nudge's purpose for this session.
+      sessionStorage.setItem(nudgeKey(site.slug), "manual");
+      instance.open();
+    } catch (cause) {
+      report(cause);
+    }
+  }, [site, config.keyId, loggedIn, report]);
+
+  const signOut = useCallback(() => {
+    loggedInSites.delete(site.slug);
+    loginIdentity.delete(site.slug);
+    // "manual", not removal: signing out shouldn't resurrect the auto-nudge.
+    sessionStorage.setItem(nudgeKey(site.slug), "manual");
+    // The spent instance can't serve another login — drop it so the next open
+    // constructs a fresh widget (its hidden leftover container is inert).
+    instances.delete(site.slug);
+    setMenuOpen(false);
+    setLoggedIn(false);
+  }, [site.slug, setLoggedIn]);
+
+  useAutoOpenNudge(site, status, config.keyId);
 
   const message = error ?? runtimeError;
   const identity = loginIdentity.get(site.slug);
@@ -325,6 +392,13 @@ export function MirrorProfile({ site, className }: { site: ResolvedSite; classNa
         disabled={!loggedIn && status !== "ready"}
         aria-label={loggedIn ? `Account — signed in to ${site.brandName}` : `Sign in to ${site.brandName}`}
         className={className}
+        // Stable hook for the agent panel's spotlight — see MirrorBridge. The
+        // aria-label carries the brand name, so it is not a usable selector.
+        data-mm-entry="login"
+        // "This is wired" marker, and only while the corner is free: the
+        // signed-in pip below occupies the same top-right spot and says
+        // something more specific than "there is a widget here".
+        data-mm-hot={!loggedIn && status === "ready" ? "" : undefined}
       >
         <UserIcon className="h-5 w-5" />
         {loggedIn ? (

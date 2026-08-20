@@ -62,6 +62,22 @@ export interface MirrorTokens {
   footerTextMuted?: string;
   /** Corner radius scale in px for cards and buttons. Default: 8 */
   radius?: number;
+  /** Brand accent, MEASURED as the largest-area painted saturated non-neutral
+   *  on the rendered page — distinct from primary, which stays the ink/CTA
+   *  ground. Absent means "not measured"; never invent one. */
+  accent?: string;
+}
+
+/** The merchant's REAL webfont, MEASURED from the rendered page (computed
+ *  font-family of visible headings, resolved against the site's @font-face
+ *  rules). This is what the PAGE renders; typography.render remains the
+ *  widget-safe substitute. Both coexist deliberately. */
+export interface MirrorWebfont {
+  /** The computed family name as the site declares it, e.g. "master". */
+  family: string;
+  /** Absolute URLs to the real font files, by weight. Loaded via @font-face
+   *  so the mirror renders the merchant's ACTUAL type, not a substitute. */
+  sources: Array<{ weight: string; url: string; style?: "normal" | "italic" }>;
 }
 
 export interface MirrorTypography {
@@ -71,11 +87,57 @@ export interface MirrorTypography {
   /** The Google font actually rendered — the honest substitute. */
   render: MirrorFont;
   weights?: Array<"300" | "400" | "500" | "600" | "700" | "800">;
+  /** The merchant's real face, MEASURED from the rendered page. When present
+   *  the page loads and renders it via @font-face; render stays the
+   *  widget-safe substitute for the checkout widgets. */
+  webfont?: MirrorWebfont;
 }
 
 // ---------------------------------------------------------------------------
 // Chrome
 // ---------------------------------------------------------------------------
+
+/** Measured chrome facts. Every field is MEASURED from the rendered page;
+ *  a field absent means "not measured", and renderers must degrade, never
+ *  invent. */
+export interface MirrorChrome {
+  header: {
+    /** Horizontal placement of the logo, from its measured centre vs the
+     *  viewport centre (tolerance ±8% of vw). */
+    logoPosition: "left" | "center" | "right";
+    /** How primary nav is reachable. "drawer" = off-canvas behind a
+     *  hamburger (measured: nav links resolve outside the viewport).
+     *  "inline" = links painted in the header band. */
+    navMode: "inline" | "drawer";
+    /** Hamburger present, and on which side. */
+    burger?: { side: "left" | "right"; sizePx: number };
+    /** Measured order of the right-hand icon cluster, left to right. */
+    actions: Array<"search" | "account" | "cart" | "wishlist">;
+    /** Measured band background. Falls back to tokens.surface. */
+    bg?: string;
+    /** Measured band height in px at 1440. */
+    heightPx?: number;
+    /** Measured CSS position of the header element. */
+    sticky: boolean;
+    /** True when a search input/pill is painted IN the header band (not an
+     *  icon that opens an overlay). */
+    inlineSearch: boolean;
+  };
+  announcement?: {
+    /** Distinct messages in rotation order. */
+    messages: string[];
+    /** Measured: the content element is animated. */
+    marquee: boolean;
+    /** Seconds for one full loop. Only meaningful when marquee. */
+    durationSec?: number;
+    bg: string;
+    color: string;
+    heightPx: number;
+    separator?: string;
+  };
+  /** Measured page ground — body background-color. */
+  pageBg?: string;
+}
 
 export interface MirrorAnnouncement {
   text: string;
@@ -162,6 +224,25 @@ export interface MirrorProduct {
   gallery?: string[];
   /** Extra PDP bullets for this product, above the shared assurances. */
   bullets?: string[];
+  /** MEASURED PDP content for THIS product.
+   *
+   *  Description, thumbnails, option groups and review count are per-product
+   *  facts: the leave-in conditioner's copy on the shampoo's page is WRONG
+   *  information, which is worse than none. So they live here, never on
+   *  `pdp.content`.
+   *
+   *  PRECEDENCE (renderers must implement exactly this):
+   *   1. `product.content.<field>` — measured from THIS product's own page.
+   *   2. `site.pdp.content.<field>` — the site-wide convention (a theme's
+   *      price note, its gallery layout), used only for fields this product
+   *      did not measure.
+   *  Field-by-field, never whole-object: a product that measured a
+   *  description but no gallery layout still inherits the site's layout.
+   *
+   *  Absent means "this product's page was not measured" — the renderer then
+   *  shows the minimal honest PDP, never another product's content and never a
+   *  generic substitute. */
+  content?: MirrorPdpContent;
   /** Mock-API order id — must match the site's mock-api/mirrors/<slug>.json.
    *  New sites: order_MIRROR{SITECODE:5}{NNN:3}. boAt keeps its legacy
    *  order_MIRRORBOAT001..008 ids. */
@@ -179,15 +260,54 @@ export interface MirrorCatalogue {
   products: MirrorProduct[];
 }
 
+/** Real PDP structure, MEASURED from the merchant's rendered product page —
+ *  never invented. If a field was not measured, renderers render nothing,
+ *  never a generic substitute. */
+export interface MirrorPdpContent {
+  /** The merchant's real description, as measured paragraphs/bullets. */
+  description?: { paragraphs: string[]; bullets: string[] };
+  /** Real option groups, e.g. { label:"Size", values:["500ml"] } and
+   *  { label:"For", values:["Frizzy","Dry","Wavy","Curly"] }. */
+  options?: Array<{ label: string; values: string[] }>;
+  /** Real review count when painted, e.g. 122. */
+  reviewCount?: number;
+  /** Real fine print, e.g. "(MRP inclusive of all taxes)". */
+  priceNote?: string;
+  /** Gallery thumbnails when a rail is measured. */
+  thumbnails?: string[];
+  /** Measured layout of the gallery rail. */
+  galleryLayout?: "thumb-rail-left" | "thumb-row-below" | "single";
+}
+
 /** Copy shown on every PDP, independent of product. */
 export interface MirrorPdpCopy {
   /** e.g. "boAt verified ratings" */
   ratingAttribution?: string;
-  /** Merchant policy bullets: warranty, delivery, returns, billing. */
-  assurances: string[];
+  /** Merchant policy bullets: warranty, delivery, returns, billing.
+   *
+   *  AUTHORED ONLY. These are promises about warranty, delivery and returns
+   *  made on a page that carries the merchant's name, so the generator is
+   *  forbidden from writing them: clone-core.mjs emits this field only if it
+   *  measured a real trust/benefit row, and otherwise omits it entirely. A
+   *  human writing a static config may still set it — that is their claim to
+   *  make, not the machine's. */
+  assurances?: string[];
+  /** Heading over the related-products rail, MEASURED from the real page's own
+   *  next-section heading (Moxie's is "Upgrade your routine"). Absent means it
+   *  was not measured; the rail then does not render, because "You may also
+   *  like" is copy no merchant wrote. */
   relatedTitle?: string;
   /** Discount flag over product imagery on cards and PDP. */
   promoBadge?: string;
+  /** SITE-WIDE PDP conventions, MEASURED from the real product pages: the
+   *  theme's price fine print, its gallery layout. Per-product facts
+   *  (description, thumbnails, options, review count) do NOT belong here —
+   *  they live on `MirrorProduct.content`, which overrides this field by
+   *  field. See the precedence note there.
+   *
+   *  A field is emitted only when every measured PDP agreed on it, so this
+   *  really is a convention rather than one product's page generalised. */
+  content?: MirrorPdpContent;
 }
 
 // ---------------------------------------------------------------------------
@@ -299,6 +419,11 @@ export interface SiteConfig {
 
   tokens: MirrorTokens;
   typography: MirrorTypography;
+
+  /** MEASURED chrome facts from the rendered page. Absent means "not
+   *  measured" — renderers degrade to the legacy header/announcement fields,
+   *  never invent structure. */
+  chrome?: MirrorChrome;
 
   announcement?: MirrorAnnouncement;
   header: MirrorHeader;

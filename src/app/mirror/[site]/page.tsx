@@ -2,7 +2,8 @@ import { notFound } from "next/navigation";
 import { Hero } from "@/components/mirror/Hero";
 import { ProductGrid } from "@/components/mirror/ProductGrid";
 import { TrustStrip } from "@/components/mirror/TrustStrip";
-import { getMirror, MIRRORS } from "@/mirrors/registry";
+import { findSite } from "@/mirrors/lookup";
+import { MIRRORS } from "@/mirrors/registry";
 import { resolveSite } from "@/mirrors/resolve";
 
 /**
@@ -18,7 +19,12 @@ import { resolveSite } from "@/mirrors/resolve";
  * Site chrome (header/footer/badge) renders from the route layout.
  */
 
-export const dynamicParams = false;
+// A runtime-cloned slug is unknown at build time, so unknown params must
+// render on demand rather than 404.
+export const dynamicParams = true;
+// Load-bearing: without it the first on-demand render is frozen in the full
+// route cache and re-cloning the same host keeps serving the first capture.
+export const revalidate = 0;
 
 export function generateStaticParams() {
   return Object.keys(MIRRORS).map((site) => ({ site }));
@@ -26,7 +32,7 @@ export function generateStaticParams() {
 
 export default async function MirrorHomePage({ params }: { params: Promise<{ site: string }> }) {
   const { site: slug } = await params;
-  const config = getMirror(slug);
+  const config = await findSite(slug);
   if (!config) notFound();
   const site = resolveSite(config);
 

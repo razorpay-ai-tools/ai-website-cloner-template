@@ -18,6 +18,11 @@ export interface BrandTokens {
   logoUrl?: string;
   /** Primary brand colour as #rrggbb. Drives the widget accent. */
   primaryColor: string;
+  /** Measured brand accent as #rrggbb, when the site has one distinct from the
+   *  ink (e.g. Moxie's #ebfc68 on ink #1c1c1c). Only ever used as a CTA colour
+   *  when the primary fails the white-text contrast guard AND the accent
+   *  passes it — never invented. */
+  accentColor?: string;
   /** Page background, used to decide whether the widget reads light or dark. */
   backgroundColor?: string;
   /** The store's own body font stack, for the surfaces that accept one. */
@@ -56,8 +61,15 @@ export function toHexColor(input: string | null | undefined): string | null {
   if (rgb) {
     // A fully transparent colour is not a brand colour — reject rather than
     // returning black, which is what naive parsing produces.
-    const alpha = value.match(/[\s,]\/?\s*([\d.]+)\s*\)$/);
-    if (alpha && Number(alpha[1]) === 0) return null;
+    //
+    // The alpha must be matched as the FOURTH component, anchored to the full
+    // function. Matching "the last number before )" instead reads the BLUE
+    // channel of a three-component rgb() as its alpha, which silently rejected
+    // every colour whose blue is 0 — pure red, and the ink of any warm brand.
+    const alpha = value.match(
+      /^rgba?\(\s*-?[\d.]+[\s,]+-?[\d.]+[\s,]+-?[\d.]+\s*[,/]\s*([\d.]+%?)\s*\)$/i
+    );
+    if (alpha && Number.parseFloat(alpha[1]) === 0) return null;
 
     const channels = [rgb[1], rgb[2], rgb[3]].map((channel) =>
       Math.max(0, Math.min(255, Math.round(Number(channel))))
@@ -65,10 +77,18 @@ export function toHexColor(input: string | null | undefined): string | null {
     return `#${channels.map((c) => c.toString(16).padStart(2, "0")).join("")}`;
   }
 
+  // Named colours, 8-digit hex, colour functions (oklch/color-mix/…) and
+  // var() references land here. Unparseable is the honest answer: every caller
+  // treats null as "no signal" and tries its next candidate.
   return null;
 }
 
-/** Relative luminance, for deciding light vs dark treatment. */
+/** Relative luminance, for deciding light vs dark treatment.
+ *
+ *  An unparseable colour is treated as black rather than throwing: the callers
+ *  are all "which of these two treatments" decisions, and black biases them
+ *  towards white text, which is the readable choice on the dark grounds a
+ *  failed parse most often hides (gradients, images, colour functions). */
 export function luminance(hexColor: string): number {
   const hex = toHexColor(hexColor) ?? "#000000";
   const [r, g, b] = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255);
@@ -87,6 +107,52 @@ export function readableTextOn(hexColor: string): "#ffffff" | "#111111" {
   return isDark(hexColor) ? "#ffffff" : "#111111";
 }
 
+/** WCAG contrast ratio between two colours, 1..21. */
+export function contrastRatio(a: string, b: string): number {
+  const la = luminance(a);
+  const lb = luminance(b);
+  const [hi, lo] = la >= lb ? [la, lb] : [lb, la];
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+/** Checkout renders WHITE text on the theme/CTA colour, so any colour we hand
+ *  it must hold at least 3:1 against white or the CTA label disappears (this
+ *  is exactly how Moxie's light #ebfc68 accent cannot be the theme colour even
+ *  though it IS the brand's loudest colour). Order of preference:
+ *   1. the site's primary/ink, when it carries white text;
+ *   2. the measured accent, when the primary is too light but the accent isn't;
+ *   3. a dark ink fallback (#1c1c1c) — readable on anything, brand-neutral,
+ *      and NOT Razorpay blue, so a failed extraction never dresses a merchant
+ *      in someone else's colour. */
+export const CHECKOUT_MIN_CONTRAST_ON_WHITE = 3;
+export const CHECKOUT_INK_FALLBACK = "#1c1c1c";
+
+export function checkoutThemeColor(tokens: {
+  primary?: string | null;
+  accent?: string | null;
+}): string {
+  const primary = toHexColor(tokens.primary);
+  if (primary && contrastRatio(primary, "#ffffff") >= CHECKOUT_MIN_CONTRAST_ON_WHITE) {
+    return primary;
+  }
+  const accent = toHexColor(tokens.accent);
+  if (accent && contrastRatio(accent, "#ffffff") >= CHECKOUT_MIN_CONTRAST_ON_WHITE) {
+    return accent;
+  }
+  return CHECKOUT_INK_FALLBACK;
+}
+
+/** The single CTA colour every widget is dressed in. All four mappers below
+ *  paint white-on-colour labels, so they must ask the same guarded question:
+ *  if they derived it separately they could disagree, and a page whose checkout
+ *  and sidecart are different colours reads as two different brands. */
+function widgetCtaColor(brand: BrandTokens): string {
+  return checkoutThemeColor({ primary: brand.primaryColor, accent: brand.accentColor });
+}
+
+/** Resolves a possibly-relative asset reference against the current page.
+ *  Browser-only (reads window.location) — an unparseable reference is dropped,
+ *  because a broken logo URL renders a broken image inside the widget. */
 function absoluteUrl(raw: string | null | undefined): string | undefined {
   if (!raw) return undefined;
   try {
@@ -225,6 +291,10 @@ export function matchAllowlistedFont(fontStack: string | undefined): string | un
 
   // No exact match: fall back by classification, which at least preserves
   // whether the store reads as a serif or a sans.
+  //
+  // The leading boundary is deliberately NOT \b: it must exclude "-" so that
+  // the near-universal "sans-serif" tail of a font stack is not read as a
+  // request for a serif face.
   const stack = fontStack.toLowerCase();
   if (/(^|[\s,"'])(serif|georgia|times|garamond|playfair|merriweather)/.test(stack)) {
     return "Playfair Display";
@@ -269,10 +339,23 @@ export interface CheckoutThemeOptions {
  *    as undefined.
  */
 export function toCheckoutTheme(brand: BrandTokens, options: { wideLogo?: boolean } = {}): CheckoutThemeOptions {
-  const primary = toHexColor(brand.primaryColor) ?? "#3395ff";
-  const surface = toHexColor(brand.backgroundColor ?? "") ?? undefined;
+  // ONE source for the checkout colour: the site's tokens, contrast-guarded.
+  // Never the raw primary and never a Razorpay-blue fallback.
+  const primary = widgetCtaColor(brand);
+  const surface = toHexColor(brand.backgroundColor) ?? undefined;
   const headingFont = matchAllowlistedFont(brand.fontFamily);
   const locale = normaliseLocale(brand.locale);
+
+  // A wide logo is letterboxed into checkout's 32x32 `image` slot, so it goes
+  // into `wordmark` instead — that slot renders at free width. The two slots
+  // are mutually exclusive; the widget auto-monochromes a wordmark for
+  // contrast.
+  const asWordmark = Boolean(brand.logoUrl && options.wideLogo);
+  const logo: { image?: string; wordmark?: string } = {};
+  if (brand.logoUrl) {
+    if (asWordmark) logo.wordmark = brand.logoUrl;
+    else logo.image = brand.logoUrl;
+  }
 
   const theme: Record<string, unknown> = {
     color: primary,
@@ -280,13 +363,7 @@ export function toCheckoutTheme(brand: BrandTokens, options: { wideLogo?: boolea
   };
 
   if (surface) theme.surface = surface;
-
-  // A wide logo is letterboxed into checkout's 32x32 square, so it is passed as
-  // a wordmark instead — which renders at free width. Note the widget then
-  // auto-monochromes it for contrast.
-  if (brand.logoUrl && options.wideLogo) {
-    theme.title_style = "wordmark";
-  }
+  if (asWordmark) theme.title_style = "wordmark";
 
   if (headingFont) {
     theme.font_family = { heading: headingFont, body: headingFont === "Playfair Display" ? "Inter" : headingFont };
@@ -298,8 +375,7 @@ export function toCheckoutTheme(brand: BrandTokens, options: { wideLogo?: boolea
 
   return {
     name: brand.name,
-    ...(brand.logoUrl && !options.wideLogo ? { image: brand.logoUrl } : {}),
-    ...(brand.logoUrl && options.wideLogo ? { wordmark: brand.logoUrl } : {}),
+    ...logo,
     ...(locale ? { locale } : {}),
     theme,
   };
@@ -308,7 +384,8 @@ export function toCheckoutTheme(brand: BrandTokens, options: { wideLogo?: boolea
 /** Sidecart accepts exactly one themeable value: a single colour. No font, no
  *  border radius, no logo. */
 export function toSidecartTheme(brand: BrandTokens): { theme: { color: string } } {
-  return { theme: { color: toHexColor(brand.primaryColor) ?? "#3395ff" } };
+  // Sidecart also paints white text on this colour, so the same guard applies.
+  return { theme: { color: widgetCtaColor(brand) } };
 }
 
 /**
@@ -322,7 +399,9 @@ export function toSidecartTheme(brand: BrandTokens): { theme: { color: string } 
  * widget computes it from contrast and ignores any value we set.
  */
 export function toRazorpayIdCssVars(brand: BrandTokens): Record<string, string> {
-  const primary = toHexColor(brand.primaryColor) ?? "#3395ff";
+  // Same guarded single source as checkout — the widget's CTA also has to
+  // carry its label, and a failed extraction must not paint Razorpay blue.
+  const primary = widgetCtaColor(brand);
   return {
     "--rzp-id-cta": primary,
     "--rzp-id-border-radius": "8px",
@@ -338,10 +417,11 @@ export function toRazorpayIdWidgetTheme(brand: BrandTokens): {
   font_family: string;
   display_text: { heading: string; carousel: Array<{ icon: string; text: string }> };
 } {
-  const primary = toHexColor(brand.primaryColor) ?? "#3395ff";
+  const primary = widgetCtaColor(brand);
   return {
     background_color: primary,
-    button_color: readableTextOn(primary) === "#ffffff" ? "#ffffff" : "#111111",
+    // The button sits ON the background colour, so it takes the readable ink.
+    button_color: readableTextOn(primary),
     // Heading font only — the body font always comes from checkout preferences.
     font_family: matchAllowlistedFont(brand.fontFamily) ?? "Inter",
     display_text: {

@@ -1,4 +1,4 @@
-/* eslint-disable @next/next/no-img-element */
+/* eslint-disable @next/next/no-img-element -- plain img keeps mirrors dependency-light and lets runtime clones point straight at arbitrary source CDNs, which next/image would need whitelisted up front */
 
 import Link from "next/link";
 import { assetUrl, formatMoney, pdpHref, type ResolvedSite } from "@/mirrors/resolve";
@@ -28,7 +28,14 @@ function ProductCard({ site, product }: { site: ResolvedSite; product: MirrorPro
   return (
     <article className="group flex flex-col overflow-hidden rounded-[var(--mirror-radius)] border border-black/10 bg-[var(--mirror-surface)] transition hover:shadow-lg">
       <Link href={pdp} className="relative block bg-[var(--mirror-surface-muted)]">
-        <img src={assetUrl(site, product.image)} alt={product.title} className="aspect-square w-full object-contain p-4 transition group-hover:scale-[1.03]" loading="lazy" />
+        {/* referrerPolicy: runtime clones hotlink the source CDN, and many 403 a foreign Referer. */}
+        <img
+          src={assetUrl(site, product.image)}
+          alt={product.title}
+          className="aspect-square w-full object-contain p-4 transition group-hover:scale-[1.03]"
+          loading="lazy"
+          referrerPolicy="no-referrer"
+        />
         {site.pdp.promoBadge ? (
           <span className="absolute left-0 top-3 bg-[var(--mirror-sale)] px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-white">
             {site.pdp.promoBadge}

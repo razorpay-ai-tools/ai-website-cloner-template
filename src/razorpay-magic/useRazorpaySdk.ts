@@ -15,22 +15,42 @@ type Status = "loading" | "ready" | "error";
  *  Confirm the config landed by checking where the iframe points. */
 function seedConfig(kind: SdkKind, source: MagicSource): void {
   const cfg = SOURCES[source];
-  const w = window as unknown as Record<string, { config?: unknown }>;
+  const w = window as unknown as Record<string, unknown>;
+
+  /**
+   * Seeding is a ONE-TIME, pre-script act, and the guard below is what makes it
+   * one-time. Once the bundle has run, the global IS the constructor; assigning
+   * an object literal over it — even one spread from the constructor's own
+   * enumerable props — turns `new Razorpay(...)` into
+   * "Razorpay is not a constructor" and every checkout button dies.
+   *
+   * That is not hypothetical: `loadScript` memoises by URL, so a client-side
+   * navigation (home → PDP) re-runs this effect WITHOUT re-adding the script.
+   * Unguarded, the second mount clobbered the loaded constructor and the PDP's
+   * Add to Cart / Buy Now both failed while the home page had worked seconds
+   * earlier — MEASURED: `typeof window.Razorpay` went "function" → "object"
+   * across one product-card click.
+   *
+   * Skipping the reseed is safe because the SDK reads this config once at
+   * script init and keeps its own copy; the live constructor needs nothing
+   * from us. (A `source` switch mid-session would want a fresh config, but it
+   * also needs a different bundle, which a reload provides — we must not trade
+   * a working checkout for that edge.)
+   */
+  const seed = (globalName: string, config: unknown): void => {
+    if (typeof w[globalName] === "function") return;
+    const current = (w[globalName] ?? {}) as Record<string, unknown>;
+    w[globalName] = { ...current, config };
+  };
 
   if (kind === "magicCheckout") {
-    w.Razorpay = {
-      ...(w.Razorpay ?? {}),
-      config: { api: cfg.api, frameApi: cfg.api, frame: cfg.checkoutFrame },
-    };
+    seed("Razorpay", { api: cfg.api, frameApi: cfg.api, frame: cfg.checkoutFrame });
   } else if (kind === "sidecart") {
     // api must be the MOCK base (origin + /api), not the bare origin: the
     // sidecart bundle honours this config, and the drawer's iframe blocks on
     // its own /v2/preferences + /v1/magic/sidecart/config calls — pointed at
     // the bare origin they 404 and the drawer never paints.
-    w.RazorpayCart = {
-      ...(w.RazorpayCart ?? {}),
-      config: { api: cfg.api.replace(/\/$/, ""), frame: `${cfg.origin}/sidecart.html` },
-    };
+    seed("RazorpayCart", { api: cfg.api.replace(/\/$/, ""), frame: `${cfg.origin}/sidecart.html` });
   }
   // razorpayId and sso derive their frames from their own config modules (the
   // dev builds hardcode localhost:8000) and need no seed.

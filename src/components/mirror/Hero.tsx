@@ -1,12 +1,15 @@
 "use client";
 
-/* eslint-disable @next/next/no-img-element */
+/* eslint-disable @next/next/no-img-element -- plain img keeps mirrors dependency-light and lets runtime clones point straight at arbitrary source CDNs */
 
 import { useEffect, useState } from "react";
 import { assetUrl, type ResolvedSite } from "@/mirrors/resolve";
 
 /** Time-driven carousel matching the sources it mirrors: configurable
- *  autoplay, arrows, dot indicators. autoplayMs 0 disables autoplay. */
+ *  autoplay, arrows, dot indicators. autoplayMs 0 disables autoplay.
+ *
+ *  Every slide carries the measured intrinsic aspect ratio, so the band holds
+ *  its height from first paint and the catalogue below it never jumps. */
 export function Hero({ site }: { site: ResolvedSite }) {
   const hero = site.hero;
   const [active, setActive] = useState(0);
@@ -25,13 +28,17 @@ export function Hero({ site }: { site: ResolvedSite }) {
   return (
     <section className="relative w-full overflow-hidden" aria-label="Featured offers">
       <div className="flex transition-transform duration-700 ease-out" style={{ transform: `translateX(-${active * 100}%)` }}>
-        {hero.slides.map((slide) => (
+        {/* Index-keyed: a captured carousel can repeat the same banner file,
+            and the slide order is fixed. */}
+        {hero.slides.map((slide, index) => (
           <img
-            key={slide.src}
+            key={index}
             src={assetUrl(site, slide.src)}
             alt={slide.alt}
             className="w-full shrink-0 object-cover"
             style={{ aspectRatio: `${aspectW} / ${aspectH}` }}
+            // Runtime clones hotlink the source CDN; many 403 a foreign Referer.
+            referrerPolicy="no-referrer"
           />
         ))}
       </div>
@@ -56,9 +63,9 @@ export function Hero({ site }: { site: ResolvedSite }) {
           </button>
 
           <div className="absolute bottom-3 left-1/2 flex -translate-x-1/2 gap-1.5">
-            {hero.slides.map((slide, index) => (
+            {hero.slides.map((_slide, index) => (
               <button
-                key={slide.src}
+                key={index}
                 type="button"
                 aria-label={`Go to slide ${index + 1}`}
                 onClick={() => setActive(index)}
