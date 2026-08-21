@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { listAllSites } from "@/mirrors/lookup";
+import { listAllSites, mirrorHosts } from "@/mirrors/lookup";
 import { mirrorHref } from "@/mirrors/resolve";
 
 // Runtime mirrors live in a JSON file outside the module graph, so this must
@@ -20,16 +20,25 @@ const CORS_HEADERS: Record<string, string> = {
  *  app reads slug/hosts/label/mirrorPath. */
 export async function GET() {
   const sites = await listAllSites();
-  const registry = sites.map(({ config, runtime }) => ({
-    slug: config.slug,
-    // Dedupe: generated configs already list sourceHost among aliasHosts.
-    hosts: [...new Set([config.provenance.sourceHost, ...(config.provenance.aliasHosts ?? [])])],
-    label: config.brandName,
+  const registry = sites.map((listing) => ({
+    slug: listing.config.slug,
+    // mirrorHosts(), not the provenance pair inline: this list and the clone
+    // route's cache lookup have to recognise exactly the same hosts, or a host
+    // the registry links to a mirror is a host the route re-clones. It also
+    // adds the host the merchant PASTED, which is the only record of a
+    // storefront that redirects across domains (moxiebeauty.com → moxielash.com).
+    hosts: mirrorHosts(listing),
+    label: listing.config.brandName,
     // mirrorHref, not a literal: the landing app follows this path, so it has
     // to be the same string the route segment actually is.
-    mirrorPath: mirrorHref(config.slug),
-    runtime,
-    capturedAt: config.provenance.capturedAt,
+    mirrorPath: mirrorHref(listing.config.slug),
+    runtime: listing.runtime,
+    capturedAt: listing.config.provenance.capturedAt,
+    /** Last successful capture, as a full ISO instant. `capturedAt` on a
+     *  generated config is a bare date, which cannot express "an hour ago";
+     *  runtime clones carry the precise time and statics have no mutable
+     *  record, so this is absent for them. */
+    ...(listing.meta ? { updatedAt: listing.meta.updatedAt } : {}),
   }));
   return NextResponse.json(registry, {
     headers: { ...CORS_HEADERS, "Cache-Control": "no-store" },

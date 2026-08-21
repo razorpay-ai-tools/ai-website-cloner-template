@@ -393,6 +393,32 @@ export async function listRuntimeSites(): Promise<SiteConfig[]> {
     .map((slug) => sites[slug]);
 }
 
+/** One runtime site with its operational record, as stored. */
+export interface RuntimeSiteEntry {
+  config: SiteConfig;
+  meta: RuntimeSiteMeta;
+}
+
+/**
+ * Every runtime site paired with its meta, slug-sorted, from ONE read.
+ *
+ * listRuntimeSites() + a getRuntimeMeta() per slug would be correct but reads
+ * the store 1+N times; the clone route needs both halves of every entry on its
+ * cache-lookup path, which has a sub-second budget. normaliseStoreFile writes
+ * `meta[slug]` for every `sites[slug]` it keeps, so the pairing is total and
+ * the `?? normaliseMeta(...)` below is unreachable belt-and-braces against a
+ * future reader that is less strict.
+ */
+export async function listRuntimeEntries(): Promise<RuntimeSiteEntry[]> {
+  const { sites, meta } = readStore();
+  return Object.keys(sites)
+    .sort()
+    .map((slug) => ({
+      config: sites[slug],
+      meta: meta[slug] ?? normaliseMeta(undefined, sites[slug]),
+    }));
+}
+
 /** Operational record for one runtime site (source URL, timestamps, degraded
  *  flag) — the parts of a clone that are not rendered. */
 export async function getRuntimeMeta(slug: string): Promise<RuntimeSiteMeta | undefined> {
@@ -868,12 +894,15 @@ function coerceNumberLocale(value: unknown): string {
 
 function coerceCurrency(value: unknown): SiteConfig["currency"] {
   const raw = asRecord(value);
+  const candidate = optionalString(raw.code)?.toUpperCase() ?? "";
   return {
-    // The schema pins INR; the mirror's money formatter and the mock order
-    // amounts are paise either way.
-    code: "INR",
-    symbol: requiredString(raw.symbol, "₹"),
+    // ISO 4217 alphabetic codes are exactly three letters. Invalid or absent
+    // scraped values fall back to the legacy INR contract; they are never
+    // passed through to checkout as arbitrary merchant-controlled strings.
+    code: /^[A-Z]{3}$/.test(candidate) ? candidate : "INR",
+    symbol: requiredString(raw.symbol, candidate === "INR" || !candidate ? "₹" : candidate),
     numberLocale: coerceNumberLocale(raw.numberLocale),
+    minorUnit: [0, 2, 3].includes(Number(raw.minorUnit)) ? Number(raw.minorUnit) : 2,
   };
 }
 

@@ -414,8 +414,9 @@ export interface SiteConfig {
   /** Merchant display name — checkout heading, metadata, aria labels. */
   brandName: string;
   locale: SupportedLocale;
-  /** Currency + number locale, replacing the baked-in ₹/en-IN formatter. */
-  currency: { code: "INR"; symbol: string; numberLocale: string };
+  /** Measured ISO currency + number locale. Amounts remain stored in the
+   *  mirror's historical 1/100 major-unit representation (`pricePaise`). */
+  currency: { code: string; symbol: string; numberLocale: string; minorUnit?: number };
 
   tokens: MirrorTokens;
   typography: MirrorTypography;

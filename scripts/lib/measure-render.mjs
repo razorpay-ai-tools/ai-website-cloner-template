@@ -291,7 +291,7 @@ const BROWSER_PROBE = () => {
   // -- header + logo ---------------------------------------------------------
   const logoCandidates = [
     ...document.querySelectorAll(
-      "header img, header svg, [class*=header] img, [class*=Header] img, a[href='/'] img, [class*=logo] img, [class*=Logo] img"
+      "header img, header svg, header [class*=logo], header [class*=Logo], [class*=header] img, [class*=Header] img, a[href='/'] img, a[href='/'] svg, [class*=logo] img, [class*=Logo] img"
     ),
   ]
     .filter(visible)
@@ -321,8 +321,19 @@ const BROWSER_PROBE = () => {
   }
 
   let logo = null;
-  const logoSrcOf = (el) =>
-    el.tagName.toLowerCase() === "img" ? el.currentSrc || el.src || null : null;
+  const logoSrcOf = (el) => {
+    const tag = el.tagName.toLowerCase();
+    // `currentSrc` resolves <picture>/<source> selection and lazy-loader
+    // srcsets to the exact asset the browser painted.
+    if (tag === "img") return el.currentSrc || el.src || null;
+    // CSS-background logos are common in older/headless storefront headers.
+    const bg = getComputedStyle(el).backgroundImage || "";
+    const match = bg.match(/url\(["']?([^"')]+)["']?\)/i);
+    if (match) {
+      try { return new URL(match[1], document.baseURI).href; } catch { /* unresolvable */ }
+    }
+    return null;
+  };
   if (logoImg) {
     logo = { rect: rectOf(logoImg), src: logoSrcOf(logoImg) };
   } else if (headerEl) {
@@ -537,6 +548,109 @@ const BROWSER_PROBE = () => {
     if (v) type[name] = v;
   }
 
+  // -- locale, currency and rendered product cards -------------------------------
+  // This is deliberately paint-led. It covers headless/custom storefronts that
+  // expose neither Shopify/Woo APIs nor complete JSON-LD, without inventing a
+  // catalogue from headings or stock imagery.
+  const htmlLang = (document.documentElement.lang || "").trim() || null;
+  const langRegion = htmlLang?.toUpperCase().split("-")[1] || null;
+  const declaredCurrency = document.querySelector(
+    'meta[itemprop="priceCurrency"], meta[property="product:price:currency"], meta[property="og:price:currency"]'
+  )?.getAttribute("content")?.trim().toUpperCase() || null;
+  const regionalCurrency = {
+    US: "USD", CA: "CAD", AU: "AUD", NZ: "NZD", SG: "SGD",
+    IN: "INR", GB: "GBP", JP: "JPY", CN: "CNY", KR: "KRW",
+  }[langRegion] || null;
+  const currencyHint = /^[A-Z]{3}$/.test(declaredCurrency || "") ? declaredCurrency : regionalCurrency;
+  const currencyDefs = [
+    { symbol: "₹", code: "INR" }, { symbol: "$", code: null },
+    { symbol: "€", code: "EUR" }, { symbol: "£", code: "GBP" },
+    { symbol: "¥", code: null }, { symbol: "₩", code: "KRW" },
+    { symbol: "₫", code: "VND" }, { symbol: "₱", code: "PHP" },
+    { symbol: "฿", code: "THB" }, { symbol: "₦", code: "NGN" },
+  ];
+  const parsePaintedPrice = (text) => {
+    const normal = String(text || "").replace(/\u00a0/g, " ");
+    // Prefer explicit ISO tokens: a bare "$" is ambiguous, whereas CAD/AUD/
+    // SGD in the exact painted string is measured evidence.
+    const iso = normal.match(/\b(INR|USD|EUR|GBP|JPY|CAD|AUD|SGD|AED|SAR|NZD|ZAR)\s*([\d][\d., ]*)/i);
+    let code = iso?.[1]?.toUpperCase() || null;
+    let symbol = code || null;
+    let amount = iso?.[2] || null;
+    if (!amount) {
+      for (const def of currencyDefs) {
+        const at = normal.indexOf(def.symbol);
+        if (at < 0) continue;
+        const hit = normal.slice(at + def.symbol.length).match(/^\s*([\d][\d., ]*)/);
+        if (!hit) continue;
+        code = def.code || currencyHint; symbol = def.symbol; amount = hit[1]; break;
+      }
+    }
+    if (!amount || !code) return null;
+    let cleaned = amount.replace(/\s/g, "");
+    const lastComma = cleaned.lastIndexOf(","), lastDot = cleaned.lastIndexOf(".");
+    const decimalAt = Math.max(lastComma, lastDot);
+    const decimalDigits = decimalAt >= 0 ? cleaned.length - decimalAt - 1 : 0;
+    if (decimalDigits === 2) {
+      cleaned = cleaned.slice(0, decimalAt).replace(/[.,]/g, "") + "." + cleaned.slice(decimalAt + 1);
+    } else cleaned = cleaned.replace(/[.,]/g, "");
+    const major = Number(cleaned);
+    const minorUnit = ["JPY", "KRW", "VND"].includes(code)
+      ? 0
+      : ["BHD", "JOD", "KWD", "OMR"].includes(code) ? 3 : 2;
+    return Number.isFinite(major) && major > 0
+      ? { minor: Math.round(major * (10 ** minorUnit)), code, symbol, minorUnit }
+      : null;
+  };
+
+  const renderedProducts = [];
+  const seenProducts = new Set();
+  for (const a of document.querySelectorAll("a[href]")) {
+    if (!deepVisible(a) || !onScreenX(a)) continue;
+    if (headerEl?.contains(a)) continue;
+    const img = a.querySelector("img");
+    if (!img || !deepVisible(img)) continue;
+    const ir = img.getBoundingClientRect();
+    if (ir.width < 70 || ir.height < 70 || ir.y > MEASURE_MAX_Y) continue;
+    const image = img.currentSrc || img.src;
+    if (!image || image.startsWith("data:")) continue;
+
+    let card = a;
+    let price = null;
+    for (let depth = 0; depth < 6 && card; depth++, card = card.parentElement) {
+      const cr = card.getBoundingClientRect();
+      if (cr.width > vw * 0.7 || cr.height > 1000) break;
+      price = parsePaintedPrice(card.innerText);
+      if (price) break;
+    }
+    if (!card || !price) continue;
+    let href;
+    try { href = new URL(a.getAttribute("href"), document.baseURI).href; } catch { continue; }
+    const heading = card.querySelector("h1,h2,h3,h4,h5,h6,[class*=title i],[class*=name i]");
+    const alt = (img.getAttribute("alt") || "").trim();
+    let title = (heading?.textContent || alt || a.getAttribute("aria-label") || "")
+      .replace(/\s+/g, " ").trim();
+    if (!title || title.length > 180) continue;
+    const key = `${href}|${image}|${title.toLowerCase()}`;
+    if (seenProducts.has(key)) continue;
+    seenProducts.add(key);
+    renderedProducts.push({
+      title: title.slice(0, 180), href, image, priceMinor: price.minor,
+      currencyCode: price.code, currencySymbol: price.symbol,
+      currencyMinorUnit: price.minorUnit,
+    });
+    if (renderedProducts.length >= 24) break;
+  }
+
+  const currencyCounts = new Map();
+  for (const product of renderedProducts) {
+    const key = `${product.currencyCode}|${product.currencySymbol}`;
+    currencyCounts.set(key, (currencyCounts.get(key) || 0) + 1);
+  }
+  const dominantCurrency = [...currencyCounts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] || null;
+  const [currencyCode, currencySymbol] = dominantCurrency ? dominantCurrency.split("|") : [null, null];
+  const currencyMinorUnit = renderedProducts.find((product) => product.currencyCode === currencyCode)?.currencyMinorUnit ?? null;
+
   // -- @font-face rules --------------------------------------------------------------
   const fontFaces = [];
   for (const sheet of document.styleSheets) {
@@ -615,6 +729,14 @@ const BROWSER_PROBE = () => {
     type,
     fontFaces,
     hero,
+    locale: {
+      htmlLang,
+      numberLocale: htmlLang || null,
+      currencyCode,
+      currencySymbol,
+      currencyMinorUnit,
+    },
+    renderedProducts,
   };
 };
 
@@ -739,6 +861,8 @@ function buildWebfont(raw) {
  *   webfont: {family:string, sources:Array<{weight:string,url:string,style?:string}>}|null,
  *   type: Record<string, {fontFamily:string,fontSize:string,fontWeight:string,color:string}>,
  *   hero: {src:string|null, rect:{x:number,y:number,w:number,h:number,cx:number}}|null,
+ *   locale: {htmlLang:string|null,numberLocale:string|null,currencyCode:string|null,currencySymbol:string|null,currencyMinorUnit:number|null},
+ *   renderedProducts: Array<{title:string,href:string,image:string,priceMinor:number,currencyCode:string,currencySymbol:string}>,
  *   nav: {links: Array<{label:string, href:string|null}>}
  * }} RenderMeasurement
  */
@@ -821,6 +945,9 @@ export async function measureRendered(page, { viewport } = {}) {
     webfont: buildWebfont(raw),
     type: raw.type || {},
     hero: raw.hero || null,
+    logo: raw.logo || null,
+    locale: raw.locale || null,
+    renderedProducts: raw.renderedProducts || [],
     nav: { links: (raw.navLinks || []).map(({ label, href }) => ({ label, href })) },
   };
 }

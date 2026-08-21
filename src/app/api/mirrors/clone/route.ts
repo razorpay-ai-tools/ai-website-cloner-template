@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { SiteConfig } from "@/mirrors/schema";
 import {
@@ -7,16 +7,27 @@ import {
   putRuntimeSite,
   withSlugLock,
 } from "@/mirrors/runtime-store";
-import { listAllSites } from "@/mirrors/lookup";
+import {
+  bareHost,
+  findSite,
+  listAllSites,
+  mirrorHosts,
+  mirrorsForHost,
+  type SiteListing,
+} from "@/mirrors/lookup";
+import { localAssetPaths } from "@/mirrors/resolve";
 // Shared clone engine. Plain .mjs (installed Node is 22.x — no TS type
 // stripping) and reached by relative path because it lives outside src/:
 // this file sits at src/app/api/mirrors/clone/, so five ".." land on the
 // repo root. Types come from the hand-written clone-core.d.mts beside it.
 import {
+  assertSafeRemoteUrl,
   cloneStorefront,
   defaultSlugForHost,
   normaliseTargetUrl,
+  redirectPreservesSiteIdentity,
 } from "../../../../../scripts/lib/clone-core.mjs";
+import { resolveSafeMirrorsDir } from "../../../../../scripts/lib/runtime-paths.mjs";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -42,11 +53,59 @@ const CLONE_TIMEOUT_MS = 50_000;
 const QUEUE_WAIT_MS = 20_000;
 /** Concurrent clones allowed process-wide. A burst must not wedge dev. */
 const MAX_CONCURRENT_CLONES = 4;
+/** Optional PDP detail must not delay the first usable live preview. */
+const LIVE_PDP_LIMIT = 2;
+const LIVE_PDP_CONCURRENCY = 2;
+const LIVE_PDP_BUDGET_MS = 6_000;
 
-const MOCK_MIRRORS_DIR =
-  process.env.MOCK_API_MIRRORS_DIR
-    ? path.resolve(process.cwd(), process.env.MOCK_API_MIRRORS_DIR)
-    : path.join(process.cwd(), ".runtime", "mock-api", "mirrors");
+/**
+ * How long a capture is presented as CURRENT.
+ *
+ * 7 days, and it is not a correctness boundary. What ages in a mirror is
+ * marketing surface — the hero banner, the announcement strip, which eight
+ * products are on the homepage — on a cadence of weeks; the tokens, nav and
+ * catalogue shape that carry the demo barely move. Against that, a re-capture
+ * costs the 6-20s measured on this machine, in front of an audience. So past
+ * the TTL the mirror is STILL served immediately, flagged `stale: true` with
+ * its `capturedAt`, and the caller decides whether to spend the seconds; only
+ * an explicit `refresh: true` re-captures. A TTL that silently re-cloned would
+ * reintroduce exactly the surprise 9.7s wait this path exists to remove.
+ *
+ * What DOES force a re-capture is a broken entry, not an old one — see
+ * assessCachedMirror().
+ */
+const CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1_000;
+
+/**
+ * How many of a cached mirror's local asset paths are probed for existence.
+ *
+ * Runtime clones keep the source CDN's absolute URLs, so localAssetPaths()
+ * returns [] for them and this limit never binds. It binds on the authored
+ * sites, whose bytes are on disk: mamaearth references 11 local paths and
+ * boat-lifestyle 20, so 24 covers every mirror in the tree today and keeps the
+ * probe O(1) rather than O(catalogue) if a future config references hundreds.
+ * A `stat` of a local file measured under 0.1ms here, so 24 of them are noise
+ * inside the sub-second budget.
+ */
+const CACHE_ASSET_PROBE_LIMIT = 24;
+
+const LOCAL_MOCK_MIRRORS_DIR = path.join(
+  process.cwd(),
+  ".runtime",
+  "mock-api",
+  "mirrors",
+);
+const MOCK_MIRRORS_DIR = resolveSafeMirrorsDir({
+  configuredDir: process.env.MOCK_API_MIRRORS_DIR,
+  baseDir: /* turbopackIgnore: true */ process.cwd(),
+  fallbackDir: LOCAL_MOCK_MIRRORS_DIR,
+  onUnsafe: ({ configuredDir, fallbackDir }) => {
+    console.warn(
+      `[clone] Refusing macOS-protected mirror directory "${configuredDir}"; ` +
+        `using "${fallbackDir}" instead.`,
+    );
+  },
+});
 
 // ---------------------------------------------------------------------------
 // CORS. The browser calls this from the landing app on :3000 with
@@ -150,6 +209,7 @@ interface CloneReport {
   timings?: Array<{ label: string; ms: number }>;
   warnings?: string[];
   note?: string;
+  finalUrl?: string;
 }
 
 interface MockOrder {
@@ -374,10 +434,6 @@ function slugify(s: string) {
   );
 }
 
-function bareHost(host: string) {
-  return String(host).toLowerCase().replace(/^www\./, "");
-}
-
 /** A dotted, letter-suffixed hostname (plus localhost / bare IPv4 for local
  *  testing). WHATWG URL parsing is far more permissive than this — it happily
  *  accepts `https://asdf` and `https://!!!` — so without this check a merchant
@@ -404,19 +460,72 @@ type SlugDecision = {
   note?: string;
 };
 
+/**
+ * Slugs with a clone IN FLIGHT right now, mapped to the host that claimed them.
+ *
+ * resolveSlug reads the store, and the store is only written when the clone
+ * finishes, so two requests that arrive together both see a free slug. For the
+ * SAME host that is exactly right — they converge on one slug and withSlugLock
+ * coalesces them into one clone. For two DIFFERENT hosts whose default slug
+ * collides (foo.com and foo.in both want "foo") it is a bug with teeth:
+ * withSlugLock would hand the second caller the FIRST caller's clone, and
+ * foo.in's merchant would be shown a mirror of foo.com. A claim closes that
+ * window — the second host sees "foo" owned and steps aside to "foo-2" — and
+ * costs nothing on the common path.
+ *
+ * On globalThis for the same reason as the semaphore and the stage bus: a
+ * module-scoped Map is reset by every Turbopack HMR generation, which would
+ * silently drop live claims.
+ */
+type SlugClaims = Map<string, { host: string; token: symbol }>;
+
+const globalForSlugClaims = globalThis as typeof globalThis & {
+  __magicMirrorSlugClaims?: SlugClaims;
+};
+const slugClaims: SlugClaims = (globalForSlugClaims.__magicMirrorSlugClaims ??= new Map());
+
+/** Claims `slug` for `host` until the returned release runs. Identity-checked
+ *  on release, so a claim taken after ours settled is never clobbered — the
+ *  coalesced-sibling case, where two requests both release the same slug. */
+function claimSlug(slug: string, host: string): () => void {
+  const token = Symbol(slug);
+  slugClaims.set(slug, { host, token });
+  return () => {
+    if (slugClaims.get(slug)?.token === token) slugClaims.delete(slug);
+  };
+}
+
 async function resolveSlug(
   desiredBase: string,
   sourceHost: string,
   explicit: boolean,
+  listings: SiteListing[],
 ): Promise<SlugDecision> {
-  const taken = new Map<string, string>(); // slug -> owning source host
+  // slug -> every host that mirror answers for, in comparison form.
+  //
+  // A SET, not the single `provenance.sourceHost` this used to read. That one
+  // field is the host the capture FINISHED on: moxiebeauty.com 30x's to
+  // moxielash.com, so every mirror of it records sourceHost "moxielash.com"
+  // while the host we are resolving for is still the pasted "moxiebeauty.com".
+  // The two could never match, so the owner check fell through to a suffix on
+  // EVERY request — 24 `moxiebeauty-N` entries, and 5 `deodap-N` from
+  // deodap.com → deodap.in. mirrorHosts() includes the pasted host, so a
+  // redirecting storefront now recognises itself and refreshes in place.
+  const taken = new Map<string, Set<string>>();
   try {
-    for (const entry of await listAllSites()) {
-      taken.set(entry.config.slug, bareHost(entry.config.provenance?.sourceHost ?? ""));
+    for (const listing of listings) {
+      taken.set(
+        listing.config.slug,
+        new Set(mirrorHosts(listing).map(bareHost).filter(Boolean)),
+      );
     }
   } catch {
     // A missing/corrupt runtime file must not block a first clone; the store
     // rebuilds it. Worst case we fall through to the reserved-slug check.
+  }
+  // In-flight claims are newer than anything on disk, so they win.
+  for (const [claimedSlug, claim] of slugClaims) {
+    taken.set(claimedSlug, new Set([bareHost(claim.host)]));
   }
 
   const host = bareHost(sourceHost);
@@ -439,8 +548,8 @@ async function resolveSlug(
       continue;
     }
 
-    const owner = taken.get(candidate);
-    if (owner === undefined) {
+    const owners = taken.get(candidate);
+    if (owners === undefined) {
       return {
         slug: candidate,
         requestedSlug: base,
@@ -452,7 +561,14 @@ async function resolveSlug(
 
     // Someone already owns this slug. The same storefront (or an explicitly
     // requested slug) refreshes in place; a different host steps aside.
-    if (owner === host || explicit) {
+    //
+    // An EMPTY owner set means a stored config carries no host at all — only
+    // reachable through a hand-edited mirrors.json, since coerceProvenance
+    // defaults sourceHost to "". Treated as ours to adopt rather than as a
+    // foreign claim: a slug nobody can be shown to own would otherwise push
+    // every future request for its base one suffix further, forever, which is
+    // the failure this whole block exists to end.
+    if (owners.size === 0 || owners.has(host) || explicit) {
       return {
         slug: candidate,
         requestedSlug: base,
@@ -576,6 +692,128 @@ async function writeMockOrdersFile(
 }
 
 // ---------------------------------------------------------------------------
+// Cache-hit policy.
+//
+// "Do I already have this store?" is answered by mirrorsForHost(). "Is what I
+// have worth serving?" is answered here, and it is deliberately strict: a
+// cached mirror that renders broken images, or whose checkout has no order
+// data, is WORSE in front of an audience than the 6-20s a fresh capture costs.
+// So a doubtful entry MISSES and re-clones.
+//
+// Every check is existence, never content: the config parses (it came through
+// the store's normaliser, and findSite proves the exact lookup the mirror route
+// performs resolves), the local assets it references are on disk, and the mock
+// order file the checkout on :8000 reads is present and parses with at least
+// one order. Measured cost of the whole assessment on this machine: see the
+// `cache_lookup` timing on any cache-hit response.
+// ---------------------------------------------------------------------------
+
+/** A miss carries a `reason` for the log only. A miss is not a failure — the
+ *  request falls through to a real clone — so the reason is never merchant-
+ *  facing copy and never reaches the response. */
+type CacheVerdict =
+  | { hit: true; warnings: string[] }
+  | { hit: false; reason: string };
+
+/** Absolute path of the mock order file the checkout on :8000 reads for a
+ *  slug. Same MOCK_MIRRORS_DIR writeMockOrdersFile targets — a cache hit that
+ *  checked a different directory than the clone writes would be a check that
+ *  proves nothing. */
+function mockOrdersPath(slug: string): string {
+  return path.join(MOCK_MIRRORS_DIR, `${slug}.json`);
+}
+
+/** True when `${slug}.json` exists, parses, and holds at least one order.
+ *  Parsed rather than merely stat'ed because an empty or truncated file is the
+ *  regression that matters: the page looks perfect and checkout opens with no
+ *  line items. 2 KB of JSON is cheaper than the syscall that fetched it. */
+async function mockOrdersUsable(slug: string): Promise<boolean> {
+  try {
+    const raw = await readFile(mockOrdersPath(slug), "utf8");
+    const parsed = JSON.parse(raw) as { orders?: Record<string, unknown> };
+    return Object.keys(parsed?.orders ?? {}).length > 0;
+  } catch {
+    return false;
+  }
+}
+
+/** Existence check over the local bytes a render of this config will request.
+ *  Empty for runtime clones (they reference the source CDN directly), so this
+ *  usually costs zero syscalls; on an authored site it catches a public/sites
+ *  directory that was cleaned up under a config that still parses. */
+async function localAssetsPresent(config: SiteConfig): Promise<string | undefined> {
+  const paths = localAssetPaths(config).slice(0, CACHE_ASSET_PROBE_LIMIT);
+  if (paths.length === 0) return undefined;
+  const root = path.join(process.cwd(), "public", "sites", config.namespace);
+  const results = await Promise.all(
+    paths.map(async (relative) => {
+      try {
+        return (await stat(path.join(root, relative))).size > 0 ? undefined : relative;
+      } catch {
+        return relative;
+      }
+    }),
+  );
+  return results.find((missing) => missing !== undefined);
+}
+
+async function assessCachedMirror(listing: SiteListing): Promise<CacheVerdict> {
+  const slug = listing.config.slug;
+  const warnings: string[] = [];
+
+  // 1. The slug resolves through the very function the mirror route calls. A
+  //    listing whose config is present but unroutable is a 404 dressed as a hit.
+  const resolved = await findSite(slug);
+  if (!resolved || resolved.slug !== slug) {
+    return { hit: false, reason: `slug "${slug}" does not resolve` };
+  }
+  // 2. Nothing to check out. The store rejects this on the way in, so this is
+  //    the backstop against a hand-edited file.
+  if (resolved.catalogue.products.length === 0) {
+    return { hit: false, reason: `"${slug}" has an empty catalogue` };
+  }
+
+  // 3. Local bytes.
+  const missingAsset = await localAssetsPresent(resolved);
+  if (missingAsset) {
+    return { hit: false, reason: `"${slug}" is missing asset ${missingAsset}` };
+  }
+
+  // 4. Checkout order data. A reserved slug is the one case where a missing
+  //    file cannot be repaired by re-cloning: writeMockOrdersFile refuses to
+  //    write reserved slugs (guard 3), and re-cloning the host would suffix to
+  //    "<base>-2" and mint the duplicate this path exists to prevent. So it
+  //    degrades to a warning — the mirror page is genuinely fine — instead of
+  //    forcing a pointless capture.
+  if (!(await mockOrdersUsable(slug))) {
+    if (!RESERVED_SLUGS.has(slug)) {
+      return { hit: false, reason: `"${slug}" has no usable checkout order data` };
+    }
+    warnings.push(
+      "Demo checkout order data is missing for this built-in mirror, so products " +
+        "may not show inside checkout.",
+    );
+  }
+
+  return { hit: true, warnings };
+}
+
+/** When this mirror was captured, and how that reads against the TTL.
+ *  `capturedAt` is the config's own ISO date; `updatedAt` on a runtime clone is
+ *  the precise instant, and is what the age is measured from when present. */
+function captureAge(listing: SiteListing): { capturedAt: string; ageMs: number; stale: boolean } {
+  const capturedAt = listing.config.provenance.capturedAt;
+  const stamp = listing.meta?.updatedAt ?? capturedAt;
+  const parsed = Date.parse(stamp);
+  // Unparseable stamp: report age 0 and stale rather than inventing a number.
+  // Something is wrong with the record, and "we do not know how old this is"
+  // is closer to stale than to fresh.
+  if (!Number.isFinite(parsed)) return { capturedAt, ageMs: 0, stale: true };
+  const ageMs = Math.max(0, Date.now() - parsed);
+  return { capturedAt, ageMs, stale: ageMs > CACHE_TTL_MS };
+}
+
+// ---------------------------------------------------------------------------
 // POST /api/mirrors/clone
 //
 // Two shapes over one implementation:
@@ -601,6 +839,23 @@ interface StageEvent {
 
 type StageSink = (event: StageEvent) => void;
 type Outcome = { status: number; body: Record<string, unknown> };
+
+/**
+ * SUCCESS SHAPE CONTRACT — `source` on any ok:true body.
+ *
+ *   "clone"  bytes were fetched from the storefront during THIS request
+ *   "cache"  an existing mirror was reused; nothing was fetched
+ *
+ * A closed two-value union, typed rather than stringly so a third value is a
+ * compile error. A consumer written before this field existed sees it missing
+ * and must read that as "clone", which is what every response was before the
+ * cache path landed.
+ *
+ * Alongside it, on both paths: `capturedAt` (ISO, when the served bytes were
+ * captured), `ageMs` (0 on a clone), `stale` (age past CACHE_TTL_MS) and
+ * `alreadyMirrored` (true only on a cache hit).
+ */
+type MirrorSource = "cache" | "clone";
 
 const NOOP_SINK: StageSink = () => {};
 
@@ -681,6 +936,12 @@ export async function POST(request: Request) {
  *  error event carries the same `code` (and the status the JSON route would
  *  have used) so both callers branch on identical values.
  *
+ *  A CACHE HIT streams zero stage events and then a result. That is correct,
+ *  not the "joined late" gap the stage bus comment describes: no phase ran, so
+ *  there is no phase to report, and inventing a synthetic one would make the
+ *  consumer log an unrecognised phase and a narrator describe work that never
+ *  happened. `source: "cache"` on the result line is the whole story.
+ *
  *  CORS matters as much here as on the JSON route: the landing app calls this
  *  cross-origin from :3000, and a streamed response missing
  *  Access-Control-Allow-Origin fails silently in the browser while curl looks
@@ -760,9 +1021,13 @@ async function runClone(request: Request, emit: StageSink): Promise<Outcome> {
   const startedAt = Date.now();
 
   // ---- body -----------------------------------------------------------------
-  let body: { url?: unknown; slug?: unknown };
+  let body: { url?: unknown; slug?: unknown; refresh?: unknown };
   try {
-    body = ((await request.json()) ?? {}) as { url?: unknown; slug?: unknown };
+    body = ((await request.json()) ?? {}) as {
+      url?: unknown;
+      slug?: unknown;
+      refresh?: unknown;
+    };
   } catch {
     return fail(COPY.badBody());
   }
@@ -788,7 +1053,7 @@ async function runClone(request: Request, emit: StageSink): Promise<Outcome> {
   const notes: string[] = [];
   if (target.note) notes.push(target.note);
 
-  // ---- slug -----------------------------------------------------------------
+  // ---- slug base ------------------------------------------------------------
   /** A slug the caller named explicitly; "" when it left the choice to us.
    *  Distinct from SlugDecision.requestedSlug, which is the slugified base we
    *  actually asked the store for. */
@@ -797,9 +1062,69 @@ async function runClone(request: Request, emit: StageSink): Promise<Outcome> {
     ? slugify(callerSlug)
     : slugify(String(defaultSlugForHost(target.host) ?? host));
 
+  // ---- cache fast path ------------------------------------------------------
+  //
+  // Before the store is read for slug allocation, and before ANY network call:
+  // if we already hold a servable mirror for this host, that is the answer.
+  //
+  // `refresh: true` and an explicit `slug` both opt out. An explicit slug keeps
+  // its established meaning — "put the capture here" is a capture instruction,
+  // not a question — and `refresh` is the caller's way of asking for new bytes
+  // without having to name a slug. Nothing else re-captures behind a waiting
+  // caller: a TTL-expired mirror is still served immediately with `stale: true`
+  // (see CACHE_TTL_MS), and there is no background revalidation, because a
+  // second writer racing the entry being served is a corruption risk the demo
+  // has nothing to gain from.
+  const refresh = body.refresh === true;
+  const wantsCache = !refresh && callerSlug.length === 0;
+
+  let listings: SiteListing[] = [];
+  const cacheLookupStart = Date.now();
+  try {
+    listings = await listAllSites();
+  } catch (err) {
+    // A missing or corrupt store is a cache miss, never a failure: the clone
+    // below rebuilds it.
+    console.warn("[clone] mirror listing failed; treating as a cache miss:", err);
+  }
+
+  if (wantsCache) {
+    for (const candidate of mirrorsForHost(listings, host, desiredBase)) {
+      const verdict = await assessCachedMirror(candidate);
+      if (!verdict.hit) {
+        console.warn(`[clone] cache miss for ${host}: ${verdict.reason}`);
+        continue;
+      }
+      return cacheOutcome(candidate, {
+        host,
+        desiredBase,
+        notes,
+        warnings: verdict.warnings,
+        lookupMs: Date.now() - cacheLookupStart,
+        totalMs: Date.now() - startedAt,
+      });
+    }
+  }
+
+  // Validate before slug allocation or any other work. clone-core repeats this
+  // before every request and redirect hop; this early gate keeps the API's
+  // failure deterministic and avoids even beginning a clone for an SSRF target.
+  //
+  // Deliberately AFTER the cache check: this gate exists to stop us FETCHING a
+  // forbidden address, and a cache hit fetches nothing at all — it is a file
+  // read of a mirror that only exists because an earlier request passed this
+  // same gate. It also costs a DNS round trip, which is most of a cache hit's
+  // budget.
+  try {
+    await assertSafeRemoteUrl(target.url);
+  } catch (err) {
+    return fail(classifyCloneError(err, target.host));
+  }
+
+  // ---- slug -----------------------------------------------------------------
   let decision: SlugDecision;
   try {
-    decision = await resolveSlug(desiredBase, host, callerSlug.length > 0);
+    decision = await resolveSlug(desiredBase, host, callerSlug.length > 0, listings);
   } catch (err) {
     console.warn("[clone] slug resolution failed:", err);
     return fail(COPY.unknown(host));
@@ -811,6 +1136,9 @@ async function runClone(request: Request, emit: StageSink): Promise<Outcome> {
   // Attach BEFORE the lock: if withSlugLock hands us somebody else's in-flight
   // clone, that clone's stages still reach this request.
   const unsubscribeStages = subscribeStages(slug, emit);
+  // Claimed for the whole clone so a different host arriving mid-flight cannot
+  // pick the same slug and be handed this clone's result by withSlugLock.
+  const releaseClaim = claimSlug(slug, host);
   try {
     const result = await withSlugLock(slug, async () => {
       // Inside the slug lock so two double-clicked identical requests share
@@ -825,6 +1153,9 @@ async function runClone(request: Request, emit: StageSink): Promise<Outcome> {
           slug,
           mode: "remote",
           signal: AbortSignal.timeout(CLONE_TIMEOUT_MS),
+          measurePdpMax: LIVE_PDP_LIMIT,
+          measurePdpConcurrency: LIVE_PDP_CONCURRENCY,
+          measurePdpBudgetMs: LIVE_PDP_BUDGET_MS,
           /** The single source of the stage truth: real phase boundaries out of
            *  the clone engine, never a timer. Broadcast rather than handed
            *  straight to `emit`, so a coalesced sibling request sees them too. */
@@ -841,8 +1172,22 @@ async function runClone(request: Request, emit: StageSink): Promise<Outcome> {
         const timings = [...(report.timings ?? [])];
 
         const sourceHost = bareHost(report.sourceHost ?? config?.provenance?.sourceHost ?? host);
+        const finalHost = (() => {
+          try {
+            return bareHost(report.finalUrl ? new URL(report.finalUrl).hostname : sourceHost);
+          } catch {
+            return sourceHost;
+          }
+        })();
+        const identityMismatch = !redirectPreservesSiteIdentity(host, finalHost);
         const productCount = report.productCount ?? config?.catalogue?.products?.length ?? 0;
-        const degraded = Boolean(report.degraded);
+        const degraded = Boolean(report.degraded) || identityMismatch;
+        if (identityMismatch) {
+          warnings.push(
+            `${host} redirected to a different site, ${finalHost}. ` +
+              "Review the destination before presenting this mirror as the original store.",
+          );
+        }
 
         // A clone that "succeeded" without a slug on the config has nothing for
         // /mirror/<slug> to resolve, so it is a failure however cheerful the
@@ -875,9 +1220,22 @@ async function runClone(request: Request, emit: StageSink): Promise<Outcome> {
 
         return {
           brandName: config?.brandName ?? report.brandName ?? sourceHost,
+          locale: config?.locale,
+          products: (config?.catalogue?.products ?? []).slice(0, 8).map((product) => ({
+            title: product.title,
+            pricePaise: product.pricePaise,
+          })),
           sourceHost,
+          requestedHost: host,
+          finalHost,
+          identityMismatch,
+          requiresConfirmation: identityMismatch,
           productCount,
           degraded,
+          // The capture's own timestamp, read back from the config the store
+          // just accepted rather than from Date.now(): the two agree today and
+          // the config is the thing a later cache hit will report.
+          capturedAt: config.provenance.capturedAt,
           warnings,
           timings,
           coreNote: report.note,
@@ -906,7 +1264,13 @@ async function runClone(request: Request, emit: StageSink): Promise<Outcome> {
         slug,
         mirrorPath,
         brandName: result.brandName,
+        locale: result.locale,
+        products: result.products,
         sourceHost: result.sourceHost,
+        requestedHost: result.requestedHost,
+        finalHost: result.finalHost,
+        identityMismatch: result.identityMismatch,
+        requiresConfirmation: result.requiresConfirmation,
         productCount: result.productCount,
         degraded: result.degraded,
         recloned: decision.recloned,
@@ -918,13 +1282,21 @@ async function runClone(request: Request, emit: StageSink): Promise<Outcome> {
          *  "boat-lifestyle-2". `recloned` says a mirror already existed at the
          *  slug we settled on; `suffixed` says we had to move. */
         suffixed: decision.suffixed,
-        /** Always false today: this route ALWAYS performs a fresh capture —
-         *  every 200 above ran the full cloneStorefront() pipeline inside the
-         *  slug lock, and there is no cache-hit path that skips it. Emitted
-         *  explicitly (rather than omitted) so a narrator can state "we just
-         *  captured this" from a field instead of from an assumption. If a
-         *  reuse path is ever added, set this true there and nowhere else. */
+        /** False on this path by construction: every 200 below this point ran
+         *  the full cloneStorefront() pipeline inside the slug lock. The one
+         *  place it is true is cacheOutcome(). */
         alreadyMirrored: false,
+        /** How this response was produced. "clone" = bytes fetched just now;
+         *  "cache" = an existing mirror was reused (cacheOutcome). A consumer
+         *  branches on this rather than inferring from timings, and a MISSING
+         *  `source` means "clone" for any consumer written before this field
+         *  existed. */
+        source: "clone" satisfies MirrorSource,
+        /** ISO date the served bytes were captured — now, on this path.
+         *  Present on both paths so the caller reads one field either way. */
+        capturedAt: result.capturedAt,
+        ageMs: 0,
+        stale: false,
         ...(notes.length > 0 ? { note: notes.join(" ") } : {}),
         warnings: result.warnings,
         timings,
@@ -939,8 +1311,97 @@ async function runClone(request: Request, emit: StageSink): Promise<Outcome> {
     console.warn(`[clone] failed for ${target.url}:`, err);
     return fail(classifyCloneError(err, host));
   } finally {
+    releaseClaim();
     unsubscribeStages();
   }
+}
+
+/**
+ * The 200 for a reused mirror, in the SAME shape a fresh clone returns.
+ *
+ * Identical field-for-field on purpose: a consumer must not need two parsers,
+ * and the honest differences are carried by `source`, `alreadyMirrored`,
+ * `capturedAt`, `ageMs` and `stale` rather than by a field being absent.
+ *
+ * `identityMismatch` is RE-DERIVED from the requested host rather than copied
+ * from the capture, so a store that redirects across domains still asks for
+ * confirmation on a cache hit — moxiebeauty.com serving a mirror of
+ * moxielash.com is exactly as much of a claim now as it was when it was
+ * captured.
+ */
+function cacheOutcome(
+  listing: SiteListing,
+  ctx: {
+    host: string;
+    desiredBase: string;
+    notes: string[];
+    warnings: string[];
+    lookupMs: number;
+    totalMs: number;
+  },
+): Outcome {
+  const config = listing.config;
+  const slug = config.slug;
+  const sourceHost = bareHost(config.provenance.sourceHost);
+  const identityMismatch = !redirectPreservesSiteIdentity(ctx.host, sourceHost);
+  const { capturedAt, ageMs, stale } = captureAge(listing);
+
+  const notes = [...ctx.notes];
+  const warnings = [...ctx.warnings];
+  if (identityMismatch) {
+    warnings.push(
+      `${ctx.host} redirected to a different site, ${sourceHost}. ` +
+        "Review the destination before presenting this mirror as the original store.",
+    );
+  }
+  notes.push(
+    stale
+      ? `Reusing the mirror at /mirror/${slug}, captured ${capturedAt}. ` +
+          "Ask for a refresh if you need today's storefront."
+      : `Reusing the mirror we already have at /mirror/${slug}, captured ${capturedAt}.`,
+  );
+
+  return {
+    status: 200,
+    body: {
+      ok: true,
+      slug,
+      mirrorPath: `/mirror/${slug}`,
+      brandName: config.brandName,
+      locale: config.locale,
+      products: config.catalogue.products.slice(0, 8).map((product) => ({
+        title: product.title,
+        pricePaise: product.pricePaise,
+      })),
+      sourceHost,
+      requestedHost: ctx.host,
+      // The capture's own final host: there was no redirect to follow this
+      // time, so the host it landed on then is the host these bytes are of.
+      finalHost: sourceHost,
+      identityMismatch,
+      requiresConfirmation: identityMismatch,
+      productCount: listing.meta?.productCount ?? config.catalogue.products.length,
+      degraded: listing.meta?.degraded ?? false,
+      // Nothing was re-captured, so nothing was refreshed in place.
+      recloned: false,
+      requestedSlug: ctx.desiredBase,
+      suffixed: slug !== ctx.desiredBase,
+      alreadyMirrored: true,
+      source: "cache" satisfies MirrorSource,
+      capturedAt,
+      ageMs,
+      stale,
+      ...(notes.length > 0 ? { note: notes.join(" ") } : {}),
+      warnings,
+      // Two labels only, and both are real measurements of this request: the
+      // assessment (store read + existence probes) and the wall clock. No
+      // clone phases are reported, because none ran.
+      timings: [
+        { label: "cache_lookup", ms: ctx.lookupMs },
+        { label: "total", ms: ctx.totalMs },
+      ],
+    },
+  };
 }
 
 function fail(f: Failure): Outcome {

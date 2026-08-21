@@ -1,5 +1,6 @@
 import type { BrandTokens } from "@/razorpay-magic/brand";
 import type { MirrorProduct, MirrorTokens, SiteConfig } from "./schema";
+import { formatCurrencyMinor } from "../../scripts/lib/currency-format.mjs";
 
 /**
  * resolveSite — turns an authored SiteConfig into everything the generic
@@ -222,6 +223,62 @@ function isAbsoluteAsset(path: string): boolean {
 }
 
 /**
+ * True for an asset reference that names its own transport and therefore has no
+ * file under assetRoot: http(s), protocol-relative `//cdn/…`, and inline forms
+ * like `data:` and `blob:`.
+ *
+ * Broader than isAbsoluteAsset on purpose, and NOT a substitute for it — this
+ * one answers "could a local file exist for this?", which is a different
+ * question from assetUrl's "should I prefix assetRoot?". A scraped storefront
+ * really does yield `data:,` and `data:image/gif;base64,…` placeholders for
+ * lazy-loaded images (example.com's capture holds a bare `data:,`), and
+ * treating one as a relative path made every cache lookup for that site fail
+ * an existence check it could never pass, so it re-cloned on every request.
+ */
+function isSelfContainedAsset(path: string): boolean {
+  return /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(path);
+}
+
+/**
+ * The assetRoot-relative asset paths a render of this config will actually
+ * request, most load-bearing first.
+ *
+ * Self-contained references are excluded, because nothing LOCAL can be missing
+ * about them: a runtime clone keeps the source CDN's absolute URLs (see
+ * assetUrl below), so for those sites this list is empty and a caller's
+ * existence check costs zero syscalls. Authored/downloaded sites —
+ * boat-lifestyle, mamaearth — are the case that matters: their bytes live under
+ * public/sites/<namespace> and CAN be cleaned up independently of the config,
+ * leaving something that parses perfectly and renders as a page of broken
+ * images.
+ *
+ * Order is deliberate. Logo first, then hero, then the catalogue, then PDP
+ * detail: a caller that probes only a prefix of this list still checks the
+ * assets a viewer notices first. Deduped, because a hero image reused as a
+ * product shot must not cost two checks.
+ */
+export function localAssetPaths(config: SiteConfig): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (value: string | undefined) => {
+    const path = String(value ?? "").trim();
+    if (!path || isSelfContainedAsset(path) || seen.has(path)) return;
+    seen.add(path);
+    out.push(path);
+  };
+
+  add(config.header.logo);
+  for (const slide of config.hero?.slides ?? []) add(slide.src);
+  for (const product of config.catalogue.products) add(product.image);
+  for (const thumbnail of config.pdp.content?.thumbnails ?? []) add(thumbnail);
+  for (const product of config.catalogue.products) {
+    for (const image of product.gallery ?? []) add(image);
+    for (const thumbnail of product.content?.thumbnails ?? []) add(thumbnail);
+  }
+  return out;
+}
+
+/**
  * Public URL of a site asset.
  *
  * Two shapes coexist and both must work:
@@ -253,5 +310,5 @@ export function absoluteAssetUrl(
 
 /** Whole-unit money in the site's own currency and number locale. */
 export function formatMoney(site: Pick<ResolvedSite, "currency">, paise: number): string {
-  return site.currency.symbol + Math.round(paise / 100).toLocaleString(site.currency.numberLocale);
+  return formatCurrencyMinor(site.currency, paise);
 }

@@ -32,6 +32,11 @@
  */
 
 import { mkdir, writeFile } from "node:fs/promises";
+import { lookup } from "node:dns/promises";
+import { request as httpRequest } from "node:http";
+import { request as httpsRequest } from "node:https";
+import { isIP } from "node:net";
+import { getCACertificates } from "node:tls";
 import path from "node:path";
 import { enrichExtraction, CANDIDATE_LIMITS } from "./ai-enrich.mjs";
 
@@ -224,6 +229,220 @@ export class CloneError extends Error {
 // Target URL
 // ---------------------------------------------------------------------------
 
+const MAX_REDIRECTS = 8;
+
+/** Local targets are useful when developing the cloner, but must never become
+ * an accidental production SSRF escape hatch. Both conditions are required. */
+function localTargetsExplicitlyAllowed() {
+  return process.env.NODE_ENV !== "production" &&
+    process.env.MAGIC_MIRROR_ALLOW_LOCALHOST === "1";
+}
+
+function ipv4Number(address) {
+  const parts = address.split(".").map(Number);
+  if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) {
+    return undefined;
+  }
+  return (((parts[0] * 256 + parts[1]) * 256 + parts[2]) * 256 + parts[3]) >>> 0;
+}
+
+function ipv4InCidr(address, base, bits) {
+  const value = ipv4Number(address);
+  const network = ipv4Number(base);
+  if (value === undefined || network === undefined) return false;
+  const mask = bits === 0 ? 0 : (0xffffffff << (32 - bits)) >>> 0;
+  return (value & mask) === (network & mask);
+}
+
+function isLoopbackAddress(address) {
+  const raw = String(address ?? "").trim().toLowerCase().split("%")[0];
+  return raw === "::1" || ipv4InCidr(raw, "127.0.0.0", 8);
+}
+
+function ipv6Bytes(address) {
+  let raw = String(address ?? "").trim().toLowerCase().split("%")[0];
+  if (isIP(raw) !== 6) return null;
+  const dotted = raw.match(/(?:^|:)(\d{1,3}(?:\.\d{1,3}){3})$/)?.[1];
+  if (dotted) {
+    const value = ipv4Number(dotted);
+    if (value === undefined) return null;
+    raw = raw.slice(0, raw.length - dotted.length) +
+      `${((value >>> 16) & 0xffff).toString(16)}:${(value & 0xffff).toString(16)}`;
+  }
+  const halves = raw.split("::");
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(":") : [];
+  const right = halves[1] ? halves[1].split(":") : [];
+  const zeros = halves.length === 2 ? 8 - left.length - right.length : 0;
+  const words = [...left, ...Array(Math.max(0, zeros)).fill("0"), ...right];
+  if (words.length !== 8) return null;
+  const bytes = new Uint8Array(16);
+  for (let index = 0; index < words.length; index++) {
+    const word = Number.parseInt(words[index] || "0", 16);
+    if (!Number.isFinite(word) || word < 0 || word > 0xffff) return null;
+    bytes[index * 2] = word >>> 8;
+    bytes[index * 2 + 1] = word & 0xff;
+  }
+  return bytes;
+}
+
+function embeddedIpv4(bytes, offset = 12) {
+  return `${bytes[offset]}.${bytes[offset + 1]}.${bytes[offset + 2]}.${bytes[offset + 3]}`;
+}
+
+/** True for addresses that must not be reached by a merchant-controlled URL.
+ * Includes private, loopback, link-local, multicast, unspecified and reserved
+ * ranges. IPv4-mapped IPv6 is reduced to IPv4 before checking. */
+export function isBlockedNetworkAddress(address) {
+  const raw = String(address ?? "").trim().toLowerCase().split("%")[0];
+  const mapped = raw.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/)?.[1];
+  if (mapped) return isBlockedNetworkAddress(mapped);
+
+  if (isIP(raw) === 4) {
+    return [
+      ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10],
+      ["127.0.0.0", 8], ["169.254.0.0", 16], ["172.16.0.0", 12],
+      ["192.0.0.0", 24], ["192.0.2.0", 24], ["192.168.0.0", 16],
+      ["198.18.0.0", 15], ["198.51.100.0", 24], ["203.0.113.0", 24],
+      ["224.0.0.0", 4], ["240.0.0.0", 4],
+    ].some(([base, bits]) => ipv4InCidr(raw, base, bits));
+  }
+  if (isIP(raw) === 6) {
+    const bytes = ipv6Bytes(raw);
+    if (!bytes) return true;
+    const firstTwelveZero = bytes.slice(0, 12).every((byte) => byte === 0);
+    const mapped = bytes.slice(0, 10).every((byte) => byte === 0) && bytes[10] === 0xff && bytes[11] === 0xff;
+    if (mapped || firstTwelveZero) return isBlockedNetworkAddress(embeddedIpv4(bytes));
+    return (bytes[0] & 0xfe) === 0xfc || // unique-local fc00::/7
+      (bytes[0] === 0xfe && (bytes[1] & 0xc0) === 0x80) || // link-local fe80::/10
+      (bytes[0] === 0xfe && (bytes[1] & 0xc0) === 0xc0) || // site-local fec0::/10
+      bytes[0] === 0xff || // multicast ff00::/8
+      (bytes[0] === 0x01 && bytes[1] === 0x00) || // discard-only 100::/64
+      (bytes[0] === 0x20 && bytes[1] === 0x01 && bytes[2] === 0x0d && bytes[3] === 0xb8) || // docs
+      (bytes[0] === 0x20 && bytes[1] === 0x02) || // 6to4 embeds an IPv4 target
+      (bytes[0] === 0x00 && bytes[1] === 0x64 && bytes.slice(2, 12).every((byte) => byte === 0xff)); // NAT64
+  }
+  return true;
+}
+
+/** Parse and resolve a remote HTTP URL before a network request. This blocks
+ * literal-IP tricks as well as public-looking names that resolve internally. */
+export async function assertSafeRemoteUrl(rawUrl, { lookupFn = lookup } = {}) {
+  return (await resolveSafeRemoteTarget(rawUrl, { lookupFn })).url;
+}
+
+async function resolveSafeRemoteTarget(rawUrl, { lookupFn = lookup } = {}) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new CloneError(`Unsafe destination URL: ${rawUrl}`, "BAD_URL");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new CloneError("Only http and https storefronts are supported.", "BAD_URL");
+  }
+  if (parsed.username || parsed.password) {
+    throw new CloneError("Storefront URLs cannot include credentials.", "BAD_URL");
+  }
+
+  const hostname = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  const isLocalName = hostname === "localhost" || hostname.endsWith(".localhost");
+  if (isLocalName) {
+    if (localTargetsExplicitlyAllowed()) {
+      const addresses = await lookupFn(hostname, { all: true, verbatim: true });
+      return { url: parsed, addresses };
+    }
+    throw new CloneError("Local storefront addresses are disabled.", "BAD_URL");
+  }
+
+  if (isIP(hostname)) {
+    const permittedLoopback = localTargetsExplicitlyAllowed() && isLoopbackAddress(hostname);
+    if (isBlockedNetworkAddress(hostname) && !permittedLoopback) {
+      throw new CloneError("Private and local storefront addresses are disabled.", "BAD_URL");
+    }
+    return { url: parsed, addresses: [{ address: hostname, family: isIP(hostname) }] };
+  }
+
+  let addresses;
+  try {
+    addresses = await lookupFn(hostname, { all: true, verbatim: true });
+  } catch (err) {
+    throw new CloneError(`Could not resolve ${hostname}.`, "FETCH_FAILED", { cause: err });
+  }
+  if (!Array.isArray(addresses) || addresses.length === 0) {
+    throw new CloneError(`Could not resolve ${hostname}.`, "FETCH_FAILED");
+  }
+  const permittedLoopback = localTargetsExplicitlyAllowed() &&
+    addresses.every(({ address }) => isLoopbackAddress(address));
+  if (addresses.some(({ address }) => isBlockedNetworkAddress(address)) && !permittedLoopback) {
+    throw new CloneError("The storefront resolves to a private or local network.", "BAD_URL");
+  }
+  return { url: parsed, addresses };
+}
+
+function fetchPinned(target, { headers, signal }) {
+  const selected = target.addresses[0];
+  return new Promise((resolve, reject) => {
+    const request = (target.url.protocol === "https:" ? httpsRequest : httpRequest)(target.url, {
+      method: "GET",
+      headers,
+      signal,
+      servername: target.url.hostname,
+      ...(target.url.protocol === "https:"
+        ? { ca: [...getCACertificates("default"), ...getCACertificates("system")] }
+        : {}),
+      lookup(_hostname, options, callback) {
+        if (options?.all) callback(null, [selected]);
+        else callback(null, selected.address, selected.family);
+      },
+    }, (incoming) => {
+      const chunks = [];
+      let size = 0;
+      incoming.on("data", (chunk) => {
+        size += chunk.length;
+        if (size > 25 * 1024 * 1024) {
+          request.destroy(new CloneError("The storefront response is too large.", "FETCH_FAILED"));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      incoming.on("end", () => {
+        const responseHeaders = new Headers();
+        for (let index = 0; index < incoming.rawHeaders.length; index += 2) {
+          responseHeaders.append(incoming.rawHeaders[index], incoming.rawHeaders[index + 1]);
+        }
+        const response = new Response(Buffer.concat(chunks), {
+          status: incoming.statusCode || 500,
+          statusText: incoming.statusMessage,
+          headers: responseHeaders,
+        });
+        Object.defineProperty(response, "url", { value: target.url.toString() });
+        resolve(response);
+      });
+      incoming.on("error", reject);
+    });
+    request.on("error", reject);
+    request.end();
+  });
+}
+
+/** Compare redirect destinations for UX/provenance reporting. This is not an
+ * access-control boundary; it prevents an unrelated brand being presented as
+ * if it were the merchant's original domain. */
+export function redirectPreservesSiteIdentity(fromHost, toHost) {
+  const clean = (host) => String(host ?? "").toLowerCase().replace(/^www\./, "").replace(/\.$/, "");
+  const a = clean(fromHost);
+  const b = clean(toHost);
+  if (!a || !b) return false;
+  if (a === b || a.endsWith(`.${b}`) || b.endsWith(`.${a}`)) return true;
+  // Without a complete Public Suffix List, comparing the last two labels is
+  // unsafe (`one.com.br` and `two.com.br` are different merchants). Limit the
+  // alias rule to conventional storefront prefixes; everything else requires
+  // explicit merchant confirmation.
+  const stripAlias = (host) => host.replace(/^(?:www|shop|store|checkout)\./, "");
+  return stripAlias(a) === stripAlias(b);
+}
+
 /**
  * Reduce whatever the user pasted to the storefront origin.
  * Throws CloneError("BAD_URL") — never exits, never logs.
@@ -244,6 +463,11 @@ export function normaliseTargetUrl(input) {
     parsed = new URL(withScheme);
   } catch {
     throw new CloneError(`"${input}" is not a URL I can understand.`, "BAD_URL");
+  }
+  // `URL.origin` deliberately drops credentials. Reject them before reducing
+  // the pasted URL or the safety gate would never see that they were present.
+  if (parsed.username || parsed.password) {
+    throw new CloneError("Storefront URLs cannot include credentials.", "BAD_URL");
   }
   const reduced = parsed.pathname !== "/" || Boolean(parsed.search) || Boolean(parsed.hash);
   return {
@@ -274,33 +498,45 @@ function isRetriableNetworkError(err, signal) {
     .test(text);
 }
 
-/** fetch with browser UA, per-attempt timeout, caller abort, one retry on
- *  429/430 AND one retry on a thrown transport error. */
+/** Fetch with browser UA, per-attempt timeout, caller abort, one retry on
+ *  429/430 AND one retry on a thrown transport error. Redirects are followed
+ *  manually so every destination is DNS/IP validated before it is contacted. */
 export async function fetchGuarded(url, { timeout = FETCH_TIMEOUT_MS, headers = {}, signal } = {}) {
-  const doFetch = () => {
-    // Fresh timeout per attempt; the caller's signal (a route capping total
-    // wall time) aborts whichever attempt is in flight.
-    const perAttempt = AbortSignal.timeout(timeout);
-    return fetch(url, {
-      headers: { ...UA_HEADERS, ...headers },
-      redirect: "follow",
-      signal: signal ? AbortSignal.any([perAttempt, signal]) : perAttempt,
-    });
+  const doFetch = async (initialUrl) => {
+    let current = String(initialUrl);
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+      const target = await resolveSafeRemoteTarget(current);
+      const perAttempt = AbortSignal.timeout(timeout);
+      const response = await fetchPinned(target, {
+        headers: { ...UA_HEADERS, ...headers },
+        signal: signal ? AbortSignal.any([perAttempt, signal]) : perAttempt,
+      });
+      if (![301, 302, 303, 307, 308].includes(response.status)) {
+        return response;
+      }
+      const location = response.headers.get("location");
+      if (!location) return response;
+      if (hop === MAX_REDIRECTS) {
+        throw new CloneError("The storefront redirected too many times.", "FETCH_FAILED");
+      }
+      current = new URL(location, current).toString();
+    }
+    throw new CloneError("The storefront redirected too many times.", "FETCH_FAILED");
   };
   let res;
   try {
-    res = await doFetch();
+    res = await doFetch(url);
   } catch (err) {
     // A single TLS/socket reset used to kill the whole run (pilgrim.in resets
     // consistently, thesouledstore.com once). Retry once, then let it throw.
     if (!isRetriableNetworkError(err, signal)) throw err;
     await new Promise((r) => setTimeout(r, 600));
-    res = await doFetch();
+    res = await doFetch(url);
   }
   if (res.status === 429 || res.status === 430) {
     await new Promise((r) => setTimeout(r, 600));
     try {
-      res = await doFetch();
+      res = await doFetch(url);
     } catch (err) {
       if (!isRetriableNetworkError(err, signal)) throw err;
     }
@@ -1270,6 +1506,32 @@ export function paiseFromRupeeString(s) {
   return Number.isFinite(n) ? Math.round(n * 100) : undefined;
 }
 
+export function currencyMinorUnit(code) {
+  if (["JPY", "KRW", "VND"].includes(String(code).toUpperCase())) return 0;
+  if (["BHD", "JOD", "KWD", "OMR"].includes(String(code).toUpperCase())) return 3;
+  return 2;
+}
+
+function minorFromMajorString(value, code) {
+  const major = Number.parseFloat(String(value));
+  return Number.isFinite(major) ? Math.round(major * (10 ** currencyMinorUnit(code))) : undefined;
+}
+
+export function extractCurrencyEvidence(html) {
+  const source = String(html);
+  const iso = (
+    source.match(/["'](?:priceCurrency|currency_code|currencyCode)["']\s*:\s*["']([A-Z]{3})["']/i)?.[1] ||
+    source.match(/(?:itemprop|property)=["'](?:priceCurrency|currency_code|currencyCode)["'][^>]*content=["']([A-Z]{3})["']/i)?.[1] ||
+    source.match(/\b(?:priceCurrency|currency_code|currencyCode)\s*[:=]\s*["']?([A-Z]{3})\b/i)?.[1]
+  )?.toUpperCase();
+  const symbolByCode = { INR: "₹", USD: "$", EUR: "€", GBP: "£", JPY: "¥", KRW: "₩", VND: "₫" };
+  if (iso) return { code: iso, symbol: symbolByCode[iso] || iso, minorUnit: currencyMinorUnit(iso) };
+  for (const [symbol, code] of [["₹", "INR"], ["€", "EUR"], ["£", "GBP"], ["₩", "KRW"], ["₫", "VND"]]) {
+    if (source.includes(symbol)) return { code, symbol, minorUnit: currencyMinorUnit(code) };
+  }
+  return null;
+}
+
 /**
  * Shopify products.json — the whole catalogue, or one collection's.
  *
@@ -1387,6 +1649,11 @@ export async function fetchWooProducts(origin, { signal } = {}) {
       // The Store API's own permalink — the only address of a Woo PDP we can
       // trust, since the product base slug is a per-site setting.
       url: p.permalink || undefined,
+      currencyCode: typeof prices.currency_code === "string" ? prices.currency_code.toUpperCase() : undefined,
+      currencySymbol: typeof prices.currency_symbol === "string" ? stripTags(prices.currency_symbol) : undefined,
+      currencyMinorUnit: Number.isInteger(Number(prices.currency_minor_unit))
+        ? Number(prices.currency_minor_unit)
+        : undefined,
     };
   });
   return { products };
@@ -1420,7 +1687,8 @@ export function extractLdJsonProducts(html) {
       if (!type.includes("Product")) continue;
       const offers = Array.isArray(n.offers) ? n.offers[0] : n.offers;
       const price = offers?.price ?? offers?.lowPrice;
-      const pricePaise = paiseFromRupeeString(price);
+    const currencyCode = String(offers?.priceCurrency || "").toUpperCase() || undefined;
+    const pricePaise = currencyCode ? minorFromMajorString(price, currencyCode) : paiseFromRupeeString(price);
       if (!n.name || !pricePaise) continue;
       let slug;
       try {
@@ -1442,12 +1710,52 @@ export function extractLdJsonProducts(html) {
           .map((im) => (typeof im === "string" ? im : im?.url))
           .filter(Boolean),
         url: typeof n.url === "string" ? n.url : undefined,
+        currencyCode,
+        currencySymbol: currencyCode ? (extractCurrencyEvidence(`priceCurrency:${currencyCode}`)?.symbol || currencyCode) : undefined,
+        currencyMinorUnit: currencyCode ? currencyMinorUnit(currencyCode) : undefined,
       });
     }
   }
   // dedup by slug
   const seen = new Set();
   return products.filter((p) => (seen.has(p.slug) ? false : (seen.add(p.slug), true)));
+}
+
+/** Convert cards observed together on the painted homepage into the common
+ * catalogue shape. Every accepted record has a visible title, destination,
+ * image and price; incomplete cards are ignored instead of being guessed. */
+export function productsFromRenderedMeasurement(measurement, expectedOrigin) {
+  const rows = Array.isArray(measurement?.renderedProducts) ? measurement.renderedProducts : [];
+  const seen = new Set();
+  const products = [];
+  for (const row of rows) {
+    const title = typeof row?.title === "string" ? row.title.replace(/\s+/g, " ").trim() : "";
+    const image = typeof row?.image === "string" ? row.image.trim() : "";
+    const url = typeof row?.href === "string" ? row.href.trim() : "";
+    const pricePaise = Number(row?.priceMinor);
+    if (!title || !image || !url || !Number.isFinite(pricePaise) || pricePaise <= 0) continue;
+    let slug;
+    try {
+      const parsed = new URL(url);
+      if (expectedOrigin && parsed.origin !== expectedOrigin) continue;
+      slug = slugify(parsed.pathname.split("/").filter(Boolean).pop() || title);
+    } catch {
+      continue;
+    }
+    const key = `${slug}|${title.toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    products.push({
+      slug,
+      title,
+      pricePaise: Math.round(pricePaise),
+      image,
+      available: true,
+      feature: "",
+      url,
+    });
+  }
+  return products;
 }
 
 /**
@@ -1555,9 +1863,41 @@ export function gradientSvg(primary, i) {
 // Order ids
 // ---------------------------------------------------------------------------
 
+/** A stable 2-char base36 digest of the WHOLE slug, uppercased.
+ *
+ *  FNV-1a rather than anything fancier because the only property that matters is
+ *  determinism across runs and processes: the id this feeds is written into both
+ *  a site config and a mock-order file, and those two must still agree months
+ *  later without either side re-deriving it from the other. */
+function slugDigest(slug) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < slug.length; i += 1) {
+    h ^= slug.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  // 1296 = 36^2, so the modulo lands inside two base36 digits exactly.
+  return (h % 1296).toString(36).padStart(2, "0").toUpperCase();
+}
+
+/** The 5-character field that separates one mirror's order ids from another's.
+ *
+ *  `order_` + 14 chars is Razorpay's real order-id shape, and this budget is
+ *  spent MIRROR(6) + code(5) + sequence(3) = 14. The mock API on :8000 merges
+ *  every `mirrors/*.json` into ONE table keyed on the order id alone, so this
+ *  field is the only thing keeping two mirrors' orders apart.
+ *
+ *  It used to be the slug's first five alnum characters, which is not injective:
+ *  `moxiebeauty` and `moxiebeauty-2` both reduce to `MOXIE`. Whichever file the
+ *  mock loaded last won the id, so a mirror could open checkout branded as a
+ *  DIFFERENT merchant — 16 colliding ids were measured on this machine, and
+ *  re-cloning could not fix it because a re-clone reproduced the same ids.
+ *
+ *  Three leading letters keep an id traceable to its store by eye; the digest of
+ *  the full slug is what makes it unique, including across the `-2`/`-3` suffix
+ *  family, which shares every leading letter with its base. */
 export function siteCode(slug) {
   const alnum = slug.toUpperCase().replace(/[^A-Z0-9]/g, "");
-  return (alnum + "XXXXX").slice(0, 5);
+  return (alnum + "XXX").slice(0, 3) + slugDigest(slug);
 }
 
 export function orderIdsFor(slug, count) {
@@ -1819,6 +2159,7 @@ export function buildSiteConfig({
   warnings = [],
   measured = null,
   pdpSite = null,
+  currencyEvidence = null,
 }) {
   const remote = mode === "remote";
   const brandName = brand.name.display;
@@ -1933,7 +2274,6 @@ export function buildSiteConfig({
   };
 
   const configProducts = products.map((p) => {
-    const rating = p.rating ?? Math.round((4.5 + (hashStr(p.slug) % 5) / 10) * 10) / 10;
     const content = contentFor(p);
     return {
       slug: p.slug,
@@ -1942,7 +2282,7 @@ export function buildSiteConfig({
         ? { shortTitle: p.title.split(/[|(]/)[0].trim().slice(0, 40) }
         : {}),
       feature: p.feature,
-      rating,
+      ...(p.rating != null ? { rating: p.rating } : {}),
       pricePaise: p.pricePaise,
       ...(p.mrpPaise ? { mrpPaise: p.mrpPaise } : {}),
       image: imageFor(p),
@@ -1951,12 +2291,46 @@ export function buildSiteConfig({
     };
   });
 
+  // Checkout accepts a deliberately small locale set. Preserve a measured
+  // supported language (including Razorpay's aliases), otherwise use English.
+  const measuredLang = String(measured?.locale?.htmlLang || "").toLowerCase().split("-")[0];
+  const localeAliases = { bn: "ben", mr: "mar", gu: "guj", ta: "tam", te: "tel", kn: "kan" };
+  const localeCandidate = localeAliases[measuredLang] || measuredLang;
+  const locale = ["en", "ben", "hi", "mar", "guj", "tam", "tel", "kan"].includes(localeCandidate)
+    ? localeCandidate
+    : "en";
+  // Currency is carried only when the browser observed it on actual product
+  // cards. Consumers that do not yet support the code still retain the symbol
+  // and number locale, rather than silently changing the merchant's formatting.
+  const productCurrency = products.find((product) => product.currencyCode)?.currencyCode;
+  const evidence = measured?.locale?.currencyCode
+    ? {
+        code: measured.locale.currencyCode,
+        symbol: measured.locale.currencySymbol || measured.locale.currencyCode,
+        minorUnit: measured.locale.currencyMinorUnit ?? currencyMinorUnit(measured.locale.currencyCode),
+      }
+    : productCurrency
+      ? {
+          code: productCurrency,
+          symbol: products.find((product) => product.currencyCode === productCurrency)?.currencySymbol || productCurrency,
+          minorUnit: products.find((product) => product.currencyCode === productCurrency)?.currencyMinorUnit ?? currencyMinorUnit(productCurrency),
+        }
+      : currencyEvidence;
+  const currency = evidence?.code && evidence?.symbol
+    ? {
+        code: evidence.code,
+        symbol: evidence.symbol,
+        numberLocale: measured?.locale?.numberLocale || "en-IN",
+        minorUnit: evidence.minorUnit ?? currencyMinorUnit(evidence.code),
+      }
+    : { code: "INR", symbol: "₹", numberLocale: "en-IN", minorUnit: 2 };
+
   return {
     slug,
     namespace: slug,
     brandName,
-    locale: "en",
-    currency: { code: "INR", symbol: "₹", numberLocale: "en-IN" },
+    locale,
+    currency,
     tokens,
     typography,
     // Measured chrome, verbatim — the shape already matches schema.ts
@@ -2191,6 +2565,134 @@ const MEASURE_BROWSER_ARGS = [
  *  the CLI does not leave an orphan behind either. */
 const MEASURE_CLOSE_MS = 2_000;
 
+/** Close any Playwright handle without ever throwing and without waiting on a
+ *  wedged one forever. Used for browsers and contexts alike. */
+function closeQuietly(handle) {
+  return Promise.race([
+    Promise.resolve()
+      .then(() => handle.close())
+      .catch(() => {}),
+    new Promise((resolve) => setTimeout(resolve, MEASURE_CLOSE_MS)),
+  ]);
+}
+
+/**
+ * A cleanup ledger that survives abandonment.
+ *
+ * Both measure stages race their real work against a wall-clock guard, so the
+ * `finally` can run while the abandoned work is still between `launch()` and
+ * the assignment of its result — and the ORIGINAL code leaked exactly there: a
+ * guard that fired during `chromium.launch()` left `browser === null`, closed
+ * nothing, and the launch then completed into a headless Chromium nobody owned.
+ * (Not theoretical: an already-aborted `signal` rejects the guard on the first
+ * turn, i.e. always inside that window.)
+ *
+ * `track()` therefore closes a handle IMMEDIATELY when it arrives after
+ * `dispose()`, instead of parking it in a list nobody reads again.
+ */
+function cleanupLedger() {
+  let disposed = false;
+  const open = [];
+  return {
+    /** Register a handle we own, or close it now if we are already past
+     *  cleanup. Returns the handle so it can wrap an `await`. */
+    track(handle) {
+      if (disposed) void closeQuietly(handle);
+      else open.push(handle);
+      return handle;
+    },
+    /** Close everything registered, newest first (a context before the browser
+     *  that owns it), and arm `track` to self-close late arrivals. */
+    async dispose() {
+      disposed = true;
+      for (const handle of open.splice(0).reverse()) await closeQuietly(handle);
+    },
+  };
+}
+
+/** Launch one headless Chromium with the measure flags. */
+async function launchMeasureChromium() {
+  const chromium = await loadChromium();
+  return chromium.launch({ headless: true, args: MEASURE_BROWSER_ARGS });
+}
+
+/**
+ * A shared, single-owner headless-Chromium handle.
+ *
+ * WHY: measure_render and measure_pdps each called `chromium.launch()`, so one
+ * clone paid for TWO browsers and a pre-warm run over N brands paid for 2N.
+ * MEASURED on this machine against mamaearth.in, with nothing else running:
+ * launch 280-490ms in a fresh process and 62-96ms once warm, plus 779ms for the
+ * FIRST `newPage()` in a process against 40ms for every one after. So the second
+ * browser is ~0.3-1.1s of pure overhead that buys nothing, and one lease across
+ * a twelve-brand pre-warm run turns 24 launches into one.
+ *
+ * Do NOT read the "browser launch" phase in report.timings as that number: run
+ * concurrently with the homepage fetch it reports 2.9-3.5s, because spawning
+ * Chromium and its helper processes contends with the fetch (MEASURED: the same
+ * fetch is 3.1s alone and 3.8s alongside a launch). In four paired fresh-process
+ * runs the launch still finished BEFORE the HTML every time, so it costs the
+ * pipeline nothing — but the eager start is a wash rather than a saving for a
+ * single clone. It is the pre-warm run that it is really for.
+ *
+ * OWNERSHIP IS THE WHOLE POINT. A lease has exactly ONE owner: whoever called
+ * `openMeasureBrowser()` closes it, in a `finally`, and nobody else ever does.
+ * The measure stages close only what THEY created — their own context, and a
+ * browser only when no lease was handed in. `close()` is idempotent and,
+ * critically, AWAITS an in-flight launch before closing it, because closing
+ * during the launch window is the other way to orphan a Chromium.
+ */
+export function openMeasureBrowser() {
+  let launch = null;
+  let closing = null;
+  let launchMs = null;
+
+  const start = () => {
+    if (launch) return launch;
+    const startedAt = performance.now();
+    launch = launchMeasureChromium().then((browser) => {
+      launchMs = Math.round(performance.now() - startedAt);
+      return browser;
+    });
+    // The lease is deliberately created BEFORE anything awaits it — that is
+    // what buys the overlap with the homepage fetch — so a launch failure
+    // would otherwise surface as an unhandled rejection seconds before its
+    // consumer exists. Swallow it here; `browser()` awaits the same promise and
+    // still sees the real error.
+    launch.catch(() => {});
+    return launch;
+  };
+
+  return {
+    /** Begin launching now, without waiting. The whole reason the lease exists
+     *  before the first fetch. */
+    prewarm() {
+      start();
+    },
+    /** The browser, launching on first use. Rejects only if the launch failed,
+     *  which every caller already treats as "no measurement". */
+    browser() {
+      if (closing) return Promise.reject(new Error("measure browser lease is closed"));
+      return start();
+    },
+    /** How long the launch took, or null if it has not finished. Reported as a
+     *  phase so the timing table shows the overlap rather than hiding it. */
+    launchMs() {
+      return launchMs;
+    },
+    /** Idempotent, and safe at any point in the launch's lifetime. */
+    close() {
+      if (closing) return closing;
+      closing = (async () => {
+        if (!launch) return; // never launched — nothing to close
+        const browser = await launch.catch(() => null);
+        if (browser) await closeQuietly(browser);
+      })();
+      return closing;
+    },
+  };
+}
+
 /**
  * Render `url` at `viewport`, let it hydrate, and measure the painted page.
  * NEVER THROWS — see the contract above.
@@ -2201,6 +2703,10 @@ const MEASURE_CLOSE_MS = 2_000;
  *   hydrateMs  settle time after domcontentloaded (default MEASURE_HYDRATE_MS)
  *   budgetMs   hard cap on launch -> measure (default MEASURE_BUDGET_MS)
  *   signal     the clone's AbortSignal; aborting abandons the measurement
+ *   browser    a Playwright Browser owned by the CALLER (openMeasureBrowser).
+ *              Supplied: this call launches nothing and closes only its own
+ *              context. Omitted: it launches and closes its own browser, which
+ *              is what a standalone caller wants.
  * @returns {Promise<{measurement: object|null, reason?: string, detail?: string}>}
  */
 export async function measureStorefront(url, opts = {}) {
@@ -2209,30 +2715,33 @@ export async function measureStorefront(url, opts = {}) {
     hydrateMs = MEASURE_HYDRATE_MS,
     budgetMs = MEASURE_BUDGET_MS,
     signal,
+    browser: leasedBrowser,
   } = opts;
 
   if (signal?.aborted) return { measurement: null, reason: "aborted" };
 
-  let browser = null;
+  const owned = cleanupLedger();
   let timer = null;
   let onAbort = null;
   try {
     const run = (async () => {
-      const [chromium, { measureRendered }] = await Promise.all([
-        loadChromium(),
+      const [browser, { measureRendered }] = await Promise.all([
+        // A leased browser is NOT tracked: its owner closes it. Ours is.
+        leasedBrowser ?? launchMeasureChromium().then((b) => owned.track(b)),
         import("./measure-render.mjs"),
       ]);
-      browser = await chromium.launch({ headless: true, args: MEASURE_BROWSER_ARGS });
-      const context = await browser.newContext({
-        viewport,
-        userAgent: UA_HEADERS["user-agent"],
-        locale: "en-IN",
-        timezoneId: "Asia/Kolkata",
-        deviceScaleFactor: 1,
-        ignoreHTTPSErrors: true,
-        colorScheme: "light",
-        extraHTTPHeaders: { "accept-language": UA_HEADERS["accept-language"] },
-      });
+      const context = owned.track(
+        await browser.newContext({
+          viewport,
+          userAgent: UA_HEADERS["user-agent"],
+          locale: "en-IN",
+          timezoneId: "Asia/Kolkata",
+          deviceScaleFactor: 1,
+          ignoreHTTPSErrors: true,
+          colorScheme: "light",
+          extraHTTPHeaders: { "accept-language": UA_HEADERS["accept-language"] },
+        }),
+      );
       const page = await context.newPage();
       // Navigation in two non-fatal steps, because neither "load" nor even
       // "domcontentloaded" is a promise a storefront reliably keeps: "load"
@@ -2281,13 +2790,9 @@ export async function measureStorefront(url, opts = {}) {
   } finally {
     if (timer) clearTimeout(timer);
     if (signal && onAbort) signal.removeEventListener("abort", onAbort);
-    if (browser) {
-      const b = browser;
-      await Promise.race([
-        b.close().catch(() => {}),
-        new Promise((r) => setTimeout(r, MEASURE_CLOSE_MS)),
-      ]);
-    }
+    // Closes our context (and our browser, if we launched one) — including a
+    // handle the abandoned `run` only produces after this line.
+    await owned.dispose();
   }
 }
 
@@ -2486,7 +2991,10 @@ const PDP_PROBE = () => {
  *
  * @param {string[]} urls product-page URLs, already capped by the caller
  * @param {object} [opts] viewport / hydrateMs / budgetMs / concurrency /
- *                        navTimeoutMs / signal
+ *                        navTimeoutMs / signal, plus `browser`: a Playwright
+ *                        Browser owned by the CALLER, exactly as in
+ *                        measureStorefront. Supplied, this shares the clone's
+ *                        one Chromium instead of launching a second.
  * @returns {Promise<{pages: Record<string, object>, reason?: string, detail?: string}>}
  */
 export async function measureProductPages(urls, opts = {}) {
@@ -2497,6 +3005,7 @@ export async function measureProductPages(urls, opts = {}) {
     concurrency = MEASURE_PDP_CONCURRENCY,
     navTimeoutMs = MEASURE_PDP_NAV_TIMEOUT_MS,
     signal,
+    browser: leasedBrowser,
   } = opts;
 
   /** url -> measured facts. Mutated by the workers so a timeout still returns
@@ -2505,23 +3014,24 @@ export async function measureProductPages(urls, opts = {}) {
   if (!Array.isArray(urls) || urls.length === 0) return { pages, reason: "no product urls" };
   if (signal?.aborted) return { pages, reason: "aborted" };
 
-  let browser = null;
+  const owned = cleanupLedger();
   let timer = null;
   let onAbort = null;
   try {
     const run = (async () => {
-      const chromium = await loadChromium();
-      browser = await chromium.launch({ headless: true, args: MEASURE_BROWSER_ARGS });
-      const context = await browser.newContext({
-        viewport,
-        userAgent: UA_HEADERS["user-agent"],
-        locale: "en-IN",
-        timezoneId: "Asia/Kolkata",
-        deviceScaleFactor: 1,
-        ignoreHTTPSErrors: true,
-        colorScheme: "light",
-        extraHTTPHeaders: { "accept-language": UA_HEADERS["accept-language"] },
-      });
+      const browser = leasedBrowser ?? owned.track(await launchMeasureChromium());
+      const context = owned.track(
+        await browser.newContext({
+          viewport,
+          userAgent: UA_HEADERS["user-agent"],
+          locale: "en-IN",
+          timezoneId: "Asia/Kolkata",
+          deviceScaleFactor: 1,
+          ignoreHTTPSErrors: true,
+          colorScheme: "light",
+          extraHTTPHeaders: { "accept-language": UA_HEADERS["accept-language"] },
+        }),
+      );
       let next = 0;
       const worker = async () => {
         while (next < urls.length) {
@@ -2575,13 +3085,9 @@ export async function measureProductPages(urls, opts = {}) {
   } finally {
     if (timer) clearTimeout(timer);
     if (signal && onAbort) signal.removeEventListener("abort", onAbort);
-    if (browser) {
-      const b = browser;
-      await Promise.race([
-        b.close().catch(() => {}),
-        new Promise((r) => setTimeout(r, MEASURE_CLOSE_MS)),
-      ]);
-    }
+    // Closing the context also kills the pages any abandoned worker still
+    // holds; on a leased browser nothing else ever would.
+    await owned.dispose();
   }
 }
 
@@ -2656,6 +3162,11 @@ export function foldPdpSiteFacts(pages) {
  *                   then behaves exactly as it did before the stage existed)
  *   measureViewport / measureHydrateMs / measureBudgetMs
  *                   overrides for MEASURE_VIEWPORT / _HYDRATE_MS / _BUDGET_MS
+ *   browser         a lease from openMeasureBrowser(), owned and closed by the
+ *                   CALLER. Both measure stages then share the caller's one
+ *                   Chromium — which is what makes a multi-URL pre-warm run pay
+ *                   for a single launch instead of 2N. Omitted, this function
+ *                   opens its own lease and closes it in a finally.
  *   onStage         ({ phase, label, state, ms?, meta? }) => void
  *                   Optional progress tap, fired as each phase STARTS and
  *                   COMPLETES. See the stage contract below. Purely additive:
@@ -2677,6 +3188,7 @@ export function foldPdpSiteFacts(pages) {
  * measurements in report.timings.
  *
  *   phase                 always?  meta on done
+ *   browser_launch        yes*     { ok } or { ok:false, reason }
  *   fetch_homepage        yes      { status, finalUrl, redirected }
  *   detect_platform       yes      { platform }
  *   fetch_stylesheet      yes      { stylesheets, cssBytes }
@@ -2695,6 +3207,13 @@ export function foldPdpSiteFacts(pages) {
  *                                    pdpsMeasured }
  *
  * Ordering notes a narrator MUST respect:
+ *  - `browser_launch` (*) is the FIRST phase and `start`s before
+ *    `fetch_homepage`, because the launch needs nothing but a filesystem. It is
+ *    emitted whenever the clone measures anything (i.e. not under
+ *    `measure: false`), including when the caller supplied its own lease — in
+ *    which case an already-warm browser makes it a near-zero phase, which is
+ *    the point. Like the measure phases it is allowed to fail: `ok:false` here
+ *    means both measure stages will fall back to static extraction.
  *  - `measure_pdps` `start`s only once `fetch_products` has `done`, and then
  *    runs CONCURRENTLY with `measure_render` and `ai_enrichment`. It is skipped
  *    entirely under `measure: false`, `measurePdpMax: 0`, or when the catalogue
@@ -2722,6 +3241,26 @@ export function foldPdpSiteFacts(pages) {
  * ---------------------------------------------------------------------------
  */
 export async function cloneStorefront(rawUrl, opts = {}) {
+  // The browser's ONE owner, decided here and nowhere else. A caller that
+  // passed a lease keeps it (a pre-warm run reuses it across every brand); a
+  // caller that did not gets one for the duration of this clone and we close it
+  // in the finally below, on every path including a throw from the very first
+  // fetch. Under `measure: false` no browser is ever opened.
+  const ownLease = opts.measure === false || opts.browser ? null : openMeasureBrowser();
+  // Start the launch NOW: it depends on nothing, and MEASURED on mamaearth.in
+  // the homepage fetch alone is 3.3-4.4s, which is more than enough to hide it.
+  ownLease?.prewarm();
+  try {
+    return await runClonePipeline(rawUrl, opts, opts.browser ?? ownLease);
+  } finally {
+    await ownLease?.close();
+  }
+}
+
+/** The pipeline itself. Split from cloneStorefront only so the browser lease has
+ *  an unambiguous owner and a single `finally`, rather than one buried 500 lines
+ *  down inside the stage graph. */
+async function runClonePipeline(rawUrl, opts, browserLease) {
   const {
     slug: slugOverride,
     mode = "remote",
@@ -2841,6 +3380,33 @@ export async function cloneStorefront(rawUrl, opts = {}) {
 
   const target = normaliseTargetUrl(rawUrl);
 
+  // ---- browser launch (concurrent with EVERYTHING below) -------------------
+  // Deliberately the first phase and deliberately not awaited here: Chromium's
+  // launch needs no network and no HTML. MEASURED on mamaearth.in over four
+  // paired fresh-process runs, the launch always completed before the 3.4-5.7s
+  // homepage fetch did, so it never delays the pipeline — though see
+  // openMeasureBrowser for why that is a wash rather than a saving on a single
+  // clone. Both measure stages then await THIS promise instead of launching
+  // their own browser, which is the change that actually pays.
+  //
+  // A failed launch is not a failed clone (same contract as measure_render), so
+  // the failure resolves to null and each stage falls back — to a self-launch
+  // first, and to static extraction if that fails too.
+  const browserPromise =
+    browserLease === null || browserLease === undefined
+      ? Promise.resolve(null)
+      : timed(
+          "browser launch",
+          async () => browserLease.browser(),
+          () => ({ ok: true }),
+        ).catch((err) => {
+          warnings.push(
+            `Headless browser unavailable (${String(err?.message ?? err).slice(0, 120)}) — ` +
+              `the measure stages will retry once and then fall back to static extraction.`,
+          );
+          return null;
+        });
+
   // ---- fetch homepage ------------------------------------------------------
   let html, finalUrl;
   try {
@@ -2898,6 +3464,9 @@ export async function cloneStorefront(rawUrl, opts = {}) {
           navMode: r.measurement.chrome?.header?.navMode,
           announcement: Boolean(r.measurement.chrome?.announcement),
           webfont: r.measurement.webfont?.family ?? null,
+          htmlLang: r.measurement.locale?.htmlLang ?? null,
+          currencyCode: r.measurement.locale?.currencyCode ?? null,
+          renderedProductCount: r.measurement.renderedProducts?.length ?? 0,
         }
       : { ok: false, reason: r?.reason ?? "unavailable", ...(r?.detail ? { detail: r.detail } : {}) };
 
@@ -2906,13 +3475,19 @@ export async function cloneStorefront(rawUrl, opts = {}) {
       ? Promise.resolve({ measurement: null, reason: "disabled" })
       : timed(
           "measure render",
-          async () =>
-            measureStorefront(finalUrl, {
+          async () => {
+            // Already resolved by now on any real storefront — the launch ran
+            // under the homepage fetch. `null` means the shared launch failed,
+            // and measureStorefront then launches (and closes) its own.
+            const browser = await browserPromise;
+            return measureStorefront(finalUrl, {
               signal,
               viewport: measureViewport,
               hydrateMs: measureHydrateMs,
               budgetMs: measureBudgetMs,
-            }),
+              ...(browser ? { browser } : {}),
+            });
+          },
           measureMeta,
         )
           // Belt and braces. measureStorefront cannot reject, so this cannot
@@ -3039,14 +3614,19 @@ export async function cloneStorefront(rawUrl, opts = {}) {
             if (!urls.length) return { pages: {}, reason: "no addressable product pages" };
             return timed(
               "measure pdps",
-              async () =>
-                measureProductPages(urls, {
+              async () => {
+                // Same shared browser measure_render is using: one Chromium,
+                // two contexts, which is what removed the second launch.
+                const browser = await browserPromise;
+                return measureProductPages(urls, {
                   signal,
                   viewport: measureViewport,
                   hydrateMs: measurePdpHydrateMs,
                   budgetMs: measurePdpBudgetMs,
                   concurrency: measurePdpConcurrency,
-                }),
+                  ...(browser ? { browser } : {}),
+                });
+              },
               (out) => ({
                 ok: Object.keys(out?.pages ?? {}).length > 0,
                 requested: urls.length,
@@ -3106,6 +3686,19 @@ export async function cloneStorefront(rawUrl, opts = {}) {
     if (w > 0 && h > 0) brand.heroAspect = [w, h];
   }
 
+  // The rendered asset wins over a static placeholder/lazy `src`. This also
+  // covers <picture>, inline SVG and CSS-background wordmarks resolved by the
+  // browser probe. Geometry is painted size, and therefore safer than guessing
+  // intrinsic dimensions that an inline mark does not expose.
+  if (/^https?:\/\//i.test(measured?.logo?.src || "")) {
+    brand.logo = {
+      score: 100,
+      url: measured.logo.src,
+      width: Math.round(measured.logo.rect?.w || brand.logo?.width || 120),
+      height: Math.round(measured.logo.rect?.h || brand.logo?.height || 40),
+    };
+  }
+
   if (ai.applied) {
     const p = ai.patch;
     if (p.brandName) brand.name = { ...brand.name, display: p.brandName };
@@ -3161,6 +3754,18 @@ export async function cloneStorefront(rawUrl, opts = {}) {
     }
   }
 
+
+  // Custom/headless sites often have neither a public catalogue endpoint nor
+  // JSON-LD, while still painting complete product cards. Prefer those measured
+  // facts to fabricated placeholders. Keep the original failure reason in the
+  // report only when measurement also found nothing.
+  if ((productResult.products || []).length === 0) {
+    const renderedProducts = productsFromRenderedMeasurement(measured, origin);
+    if (renderedProducts.length > 0) {
+      productResult = { products: renderedProducts, source: "rendered product cards" };
+    }
+  }
+
   let degraded = false;
   const rawProducts = productResult.products || [];
   let selected = selectProducts(rawProducts);
@@ -3171,6 +3776,11 @@ export async function cloneStorefront(rawUrl, opts = {}) {
   }
   const orderIds = orderIdsFor(slug, selected.length);
   selected = selected.map((p, i) => ({ ...p, orderId: orderIds[i] }));
+  const currencyEvidence = extractCurrencyEvidence(html);
+  if (!measured?.locale?.currencyCode && !selected.some((product) => product.currencyCode) && !currencyEvidence) {
+    degraded = true;
+    warnings.push("Currency could not be verified; checkout remains preview-only until the merchant confirms it.");
+  }
 
   // ---- attach each product's OWN measured PDP facts ------------------------
   // Keyed by the product page URL the pass was given, so a product whose page
@@ -3221,7 +3831,7 @@ export async function cloneStorefront(rawUrl, opts = {}) {
     async () =>
       buildSiteConfig({
         slug, sourceHost, brand, products, assetManifest, logoPath, heroPath,
-        mode, assetOk, warnings, measured, pdpSite,
+        mode, assetOk, warnings, measured, pdpSite, currencyEvidence,
       }),
     (c) => ({
       slug: c?.slug,

@@ -48,11 +48,46 @@ export interface NormalisedTarget {
 /** Reduce anything a merchant pasted to the storefront origin.
  *  @throws {CloneError} code "BAD_URL" */
 export declare function normaliseTargetUrl(input: string): NormalisedTarget;
+export declare function isBlockedNetworkAddress(address: string): boolean;
+export declare function assertSafeRemoteUrl(
+  url: string,
+  opts?: { lookupFn?: (hostname: string, options: { all: true; verbatim: true }) => Promise<Array<{ address: string; family: number }>> },
+): Promise<URL>;
+export declare function redirectPreservesSiteIdentity(fromHost: string, toHost: string): boolean;
 
 export interface CloneTiming {
   label: string;
   ms: number;
 }
+
+/**
+ * A single-owner headless-Chromium handle shared by the measure stages.
+ *
+ * The Browser itself is deliberately NOT in this type: Playwright is a runtime
+ * require here (see loadChromium), so naming its types would drag @types into a
+ * declaration file whose whole job is to stay dependency-free. Callers only
+ * ever pass a lease through to cloneStorefront and close it — they never touch
+ * the browser.
+ */
+export interface MeasureBrowserLease {
+  /** Start the launch without waiting. Call it before the first fetch: the
+   *  launch needs no network, so it hides behind the homepage request. */
+  prewarm(): void;
+  /** The browser, launching on first use. Rejects only on launch failure, which
+   *  every consumer treats as "no measurement". */
+  browser(): Promise<unknown>;
+  /** Launch duration in ms, or null before the launch has finished. */
+  launchMs(): number | null;
+  /** Idempotent, safe at any point in the launch's lifetime, and the ONLY place
+   *  the browser is closed. Whoever called openMeasureBrowser calls this, in a
+   *  finally. */
+  close(): Promise<void>;
+}
+
+/** Open a browser lease. THE CALLER OWNS IT and must close() it in a finally.
+ *  One lease across a multi-URL pre-warm run pays for one launch instead of 2N
+ *  (measure_render and measure_pdps each used to launch their own). */
+export declare function openMeasureBrowser(): MeasureBrowserLease;
 
 export interface CloneBranding {
   name: string;
@@ -151,6 +186,62 @@ export interface CloneOptions {
     localSvgs: Record<string, string>;
     slug: string;
   }) => Promise<Map<string, CloneAssetResult> | undefined>;
+  measure?: boolean;
+  measureViewport?: { width: number; height: number };
+  measureHydrateMs?: number;
+  measureBudgetMs?: number;
+  /** A lease from openMeasureBrowser(), OWNED AND CLOSED BY THE CALLER. Both
+   *  measure stages then share that one Chromium; omitted, cloneStorefront
+   *  opens its own lease and closes it itself. */
+  browser?: MeasureBrowserLease;
+  measurePdpMax?: number;
+  measurePdpConcurrency?: number;
+  measurePdpHydrateMs?: number;
+  measurePdpBudgetMs?: number;
+  onStage?: (event: CloneStageEvent) => void;
+}
+
+/** The phase ids `onStage` reports, derived mechanically from each `timed()`
+ *  label (lowercased, non-alphanumerics collapsed to `_`) so they cannot drift
+ *  away from the keys in `report.timings`. Listed in emission order.
+ *
+ *  `browser_launch` is always first and starts before the homepage fetch, so a
+ *  consumer must not assume the first event describes network work. The four
+ *  marked optional simply do not fire when their work is skipped. */
+export type ClonePhaseId =
+  | "browser_launch"
+  | "fetch_homepage"
+  | "detect_platform"
+  | "fetch_stylesheet"
+  | "extract_brand"
+  | "ai_enrichment"
+  | "fetch_products"
+  | "measure_render"
+  | "measure_pdps"
+  | "probe_products_json"
+  | "download_assets"
+  | "build_config";
+
+/** One progress tap from `cloneStorefront`.
+ *
+ *  Every phase that fires emits exactly one `start` and exactly one `done` —
+ *  including a phase that throws, which reports `state: "done"` with
+ *  `meta.ok === false` and a `meta.reason` before the clone rejects. So a
+ *  consumer counting completions must read `meta.ok` rather than treating
+ *  `done` as success.
+ *
+ *  `meta`'s shape varies per phase and is documented against the stage contract
+ *  in `clone-core.mjs`; it is deliberately left open here rather than modelled
+ *  as a discriminated union, because a narrator that hard-codes one phase's meta
+ *  keys is the thing that breaks when a phase gains a field. */
+export interface CloneStageEvent {
+  phase: ClonePhaseId;
+  /** The human `timed()` label, e.g. "fetch homepage". Display only. */
+  label: string;
+  state: "start" | "done";
+  /** Wall-clock ms for the phase. Present on `done` only. */
+  ms?: number;
+  meta?: Record<string, unknown>;
 }
 
 /** Fetch a storefront and build its SiteConfig + mock orders payload.
@@ -283,6 +374,9 @@ export interface RawProduct {
   rating?: number;
   feature: string;
   orderId?: string;
+  /** Measured PDP/card destination when the platform does not expose a
+   * conventional /products/<slug> route. */
+  url?: string;
 }
 
 export declare function fetchShopifyProducts(
@@ -305,6 +399,16 @@ export declare function fetchWooProducts(
   opts?: { signal?: AbortSignal },
 ): Promise<{ products: RawProduct[]; reason?: string }>;
 export declare function extractLdJsonProducts(html: string): RawProduct[];
+export declare function productsFromRenderedMeasurement(measurement: {
+  renderedProducts?: Array<{
+    title?: string;
+    href?: string;
+    image?: string;
+    priceMinor?: number;
+    currencyCode?: string;
+    currencySymbol?: string;
+  }>;
+} | null | undefined): RawProduct[];
 export declare function selectProducts(all: RawProduct[]): RawProduct[];
 export declare function placeholderProducts(
   brandDisplay: string,
