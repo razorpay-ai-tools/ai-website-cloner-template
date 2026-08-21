@@ -49,6 +49,10 @@
  */
 
 import { useEffect } from "react";
+import { closeMirrorCheckouts } from "./MirrorBuyNow";
+import { closeMirrorCarts } from "./MirrorCart";
+import { closeMirrorLogins } from "./MirrorLogin";
+import { createPreviewCustomizer } from "./previewCustomization";
 
 /** The three Magic products the panel can talk about. */
 export type MirrorEntry = "checkout" | "sidecart" | "login";
@@ -56,7 +60,10 @@ export type MirrorEntry = "checkout" | "sidecart" | "login";
 /** Everything the mirror says back. A union rather than a loose record so a
  *  renamed message or a missing field is a compile error here, not a silent
  *  no-op in the panel. */
-type OutboundMessage = { type: "mm:ready" } | { type: "mm:widget-open"; widget: MirrorEntry };
+type OutboundMessage =
+  | { type: "mm:ready" }
+  | { type: "mm:widget-open"; widget: MirrorEntry }
+  | { type: "mm:customization-result"; requestId: string; ok: boolean; bullets: string[] };
 
 /** An `Entry` off the wire, or null for anything this build does not know —
  *  ignoring the unrecognised lets a newer panel add targets without breaking an
@@ -684,6 +691,7 @@ export function MirrorBridge() {
 
     const coach = createCoachMark();
     const widgets = createWidgetWatcher((widget) => post({ type: "mm:widget-open", widget }));
+    const customizer = createPreviewCustomizer();
 
     /* ── parent → mirror ────────────────────────────────────────────────── */
 
@@ -710,7 +718,27 @@ export function MirrorBridge() {
       // is trusted before it has been checked.
       const data: unknown = event.data;
       if (!data || typeof data !== "object") return;
-      const { type, target } = data as { type?: unknown; target?: unknown };
+      const { type, target, requestId, command } = data as {
+        type?: unknown;
+        target?: unknown;
+        requestId?: unknown;
+        command?: unknown;
+      };
+
+      if (type === "mm:customize") {
+        if (typeof requestId !== "string" || !requestId || requestId.length > 80) return;
+        const result = customizer.apply(command);
+        post({ type: "mm:customization-result", requestId, ...result });
+        return;
+      }
+
+      if (type === "mm:close") {
+        const entry = asMirrorEntry(target);
+        if (entry === "checkout") closeMirrorCheckouts();
+        else if (entry === "sidecart") closeMirrorCarts();
+        else if (entry === "login") closeMirrorLogins();
+        return;
+      }
 
       if (type === "mm:open") {
         const entry = asMirrorEntry(target);
@@ -753,6 +781,7 @@ export function MirrorBridge() {
       domObserver.disconnect();
       widgets.dispose();
       coach.dispose();
+      customizer.dispose();
     };
   }, []);
 

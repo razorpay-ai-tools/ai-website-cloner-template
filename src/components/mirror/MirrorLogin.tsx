@@ -35,6 +35,7 @@ interface SsoWidgetTheme {
  *  we have not verified against the SDK we load. */
 interface SsoInstance {
   open: () => void;
+  close?: () => void;
   on: (event: string, handler: (payload?: unknown) => void) => void;
   loginSuccess: () => void;
 }
@@ -98,6 +99,11 @@ function nudgeKey(siteSlug: string): string {
 }
 
 const instances = new Map<string, SsoInstance>();
+
+/** Used only by the guided parent tour to retire the surface it opened. */
+export function closeMirrorLogins(): void {
+  for (const instance of instances.values()) instance.close?.();
+}
 
 /** Last slug announced to the mock API — module scope for the same reason as
  *  the instance cache: it must survive client-side navigation, and re-mounting

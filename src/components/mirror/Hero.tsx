@@ -26,7 +26,7 @@ export function Hero({ site }: { site: ResolvedSite }) {
   const [aspectW, aspectH] = hero.aspect;
 
   return (
-    <section className="relative w-full overflow-hidden" aria-label="Featured offers">
+    <section className="relative w-full overflow-hidden" aria-label="Featured offers" data-mm-surface="hero">
       <div className="flex transition-transform duration-700 ease-out" style={{ transform: `translateX(-${active * 100}%)` }}>
         {/* Index-keyed: a captured carousel can repeat the same banner file,
             and the slide order is fixed. */}

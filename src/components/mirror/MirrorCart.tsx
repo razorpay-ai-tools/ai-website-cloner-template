@@ -18,6 +18,7 @@ import type { MirrorMilestone, MirrorProduct } from "@/mirrors/schema";
 
 interface SidecartInstance {
   open: (mode: "default" | "floating", options: { source: string; cart?: unknown }) => void;
+  close?: () => void;
   /** Push a full RzpCartDetails into the drawer (razorpay-cart.ts public
    *  method): posts set_cart_data AND snapshots the cart into the SDK's
    *  options, so a later publish_init_data handshake (iframe reload) replays
@@ -622,7 +623,17 @@ function wireAsyncEvents(site: ResolvedSite, store: CartStore, instance: Sidecar
 
 interface MagicCheckoutInstance {
   open: () => void;
+  close?: () => void;
   on: (event: string, handler: (payload: unknown) => void) => void;
+}
+
+const activeCartCheckouts = new Set<MagicCheckoutInstance>();
+
+/** Used only by the guided parent tour to retire whichever cart surface it opened. */
+export function closeMirrorCarts(): void {
+  for (const store of stores.values()) store.instance?.close?.();
+  for (const instance of activeCartCheckouts) instance.close?.();
+  activeCartCheckouts.clear();
 }
 
 /** Mock API route (added alongside this handler) that mints an order whose
@@ -698,6 +709,7 @@ async function openMagicCheckout(
       checkout_source: "sidecart",
     },
   });
+  activeCartCheckouts.add(instance);
   instance.on("payment.failed", () => {
     store.checkoutError = "Payment failed (demo environment).";
     notifyListeners(store);

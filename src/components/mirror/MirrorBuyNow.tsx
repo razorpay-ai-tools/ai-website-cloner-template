@@ -9,6 +9,7 @@ import type { MirrorProduct } from "@/mirrors/schema";
 
 interface RazorpayInstance {
   open: () => void;
+  close?: () => void;
   on: (event: string, handler: (payload: unknown) => void) => void;
 }
 
@@ -19,6 +20,11 @@ interface RazorpayInstance {
 // Keyed `${site.slug}:${product.slug}` because module scope survives
 // client-side navigation between mirrors.
 const instances = new Map<string, RazorpayInstance>();
+
+/** Used only by the guided parent tour to retire the surface it opened. */
+export function closeMirrorCheckouts(): void {
+  for (const instance of instances.values()) instance.close?.();
+}
 
 export function MirrorBuyNow({
   site,
