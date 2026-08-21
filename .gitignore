@@ -47,3 +47,11 @@ next-env.d.ts
 
 # Local temp files
 temp/
+.runtime/
+
+# Cloned merchant assets. Every runtime clone downloads its brand/hero/product
+# images here so a pre-warmed store works with no network — 0.7-2.2 MB per
+# brand, ~12 MB for the current set, and all of it regenerable by re-cloning.
+# The curated static mirrors under public/sites/<host>-<hash>/ were committed
+# before this rule and stay tracked: gitignore never affects tracked files.
+/public/sites/*
